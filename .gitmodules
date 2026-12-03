@@ -12,7 +12,8 @@
 	url = https://github.com/readest/simplecc-wasm.git
 [submodule "apps/readest-app/src-tauri/plugins/tauri-plugin-turso"]
 	path = apps/readest-app/src-tauri/plugins/tauri-plugin-turso
-	url = https://github.com/readest/tauri-plugin-turso.git
+	url = https://github.com/shengbaiwang/Glossa.git
+	branch = codex/cloud-turso
 [submodule "apps/readest-app/.claude/skills/gstack"]
 	path = apps/readest-app/.claude/skills/gstack
 	url = https://github.com/garrytan/gstack.git
