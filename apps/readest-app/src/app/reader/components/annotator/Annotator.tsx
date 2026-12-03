@@ -399,14 +399,8 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
 
   const onCreateOverlay = (event: Event) => {
     const detail = (event as CustomEvent).detail;
-    const { booknotes = [] } = getConfig(bookKey)!;
-    // Resolve the live (doc, overlayer) pair for this section so we can
-    // fan out global annotations across every text-occurrence in it.
-    const sectionContent = view?.renderer?.getContents().find((c) => c.index === detail.index) as
-      | { doc?: Document; index?: number }
-      | undefined;
-    const sectionDoc = sectionContent?.doc;
-
+    const { booknotes = [] } = getConfig(bookKey) ?? {};
+    const sectionDoc = detail.doc;
     const activeAnnotations = booknotes.filter((b) => b.type === 'annotation' && !b.deletedAt);
 
     // 1. Draw native overlays only for notes whose anchor (cfi) lives
@@ -419,11 +413,15 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
           return false;
         }
       })
-      .map((annotation) => {
-        try {
-          view?.addAnnotation(annotation);
-        } catch (err) {
-          console.warn('Failed to add annotation', { annotation, error: err });
+      .forEach((annotation) => {
+        if (!view) return;
+        const onError = (error: unknown) =>
+          console.warn('Failed to add annotation', annotation.id, error);
+        if (annotation.style) void view.addAnnotation(annotation).catch(onError);
+        if (annotation.note?.trim()) {
+          void view
+            .addAnnotation({ ...annotation, value: NOTE_PREFIX + annotation.cfi })
+            .catch(onError);
         }
       });
 
@@ -587,6 +585,8 @@ const Annotator: React.FC<{ bookKey: string; contentInsets: Insets }> = ({
     // mount. Reconnect them as well as future load events, exactly once per doc.
     for (const content of view.renderer.getContents()) {
       onLoad(new CustomEvent('load', { detail: content }));
+      if (content.overlayer)
+        onCreateOverlay(new CustomEvent('create-overlay', { detail: content }));
     }
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -48,7 +48,7 @@ export class NativeDatabaseService implements DatabaseService {
     // close by itself; without this the main file never grows past its header
     // and every written byte sits in the -wal sidecar, which file-level copy
     // or sync of the containing directory can miss.
-    await this.execute('PRAGMA wal_checkpoint(TRUNCATE)').catch(() => {});
+    await this.select('PRAGMA wal_checkpoint(TRUNCATE)').catch(() => {});
     // The plugin's arg-less close() drains EVERY open connection app-wide;
     // pass our path so closing this database cannot tear down the others
     // (statistics.db etc. dying with "database ... not loaded", READEST-6).

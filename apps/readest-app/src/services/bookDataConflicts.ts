@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { v4 as uuidv4 } from 'uuid';
 import type { BookNote } from '@/types/book';
 
 const editSchema = z.object({ id: z.string().uuid(), editedAt: z.number().finite().positive() });
@@ -19,7 +20,7 @@ export type BookDataConflict = z.infer<typeof conflictSchema>;
 export const bookDataEditTime = () =>
   typeof performance === 'undefined' ? Date.now() : performance.timeOrigin + performance.now();
 export const newBookDataEdit = (): BookDataEdit => ({
-  id: crypto.randomUUID(),
+  id: uuidv4(),
   editedAt: bookDataEditTime(),
 });
 export class BookDataConflictSaved extends Error {

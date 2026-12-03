@@ -32,6 +32,8 @@
     "shell:default",
     "process:default",
     "turso:default",
+    "allow-pdf-thumbnail",
+    "allow-pdf-cancel-thumbnail",
     "allow-pdf-open-cache",
     "allow-pdf-read-ocr-page",
     "allow-pdf-start-ocr",

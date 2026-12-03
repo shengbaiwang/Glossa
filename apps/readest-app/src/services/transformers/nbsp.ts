@@ -113,8 +113,9 @@ const TEXT_OR_SKIP = /<(style|script)\b[^>]*>[\s\S]*?<\/\1>|>([^<]+)</gi;
 
 export const nbspTransformer: Transformer = {
   name: 'nbsp',
+  enabled: (ctx) => !!NBSP_LANGUAGES[normalizedLangCode(ctx.primaryLanguage)],
 
-  transform: async (ctx) => {
+  transform: (ctx) => {
     const config = NBSP_LANGUAGES[normalizedLangCode(ctx.primaryLanguage)];
     if (!config) return ctx.content;
 

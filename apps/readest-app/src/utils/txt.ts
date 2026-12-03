@@ -1,3 +1,4 @@
+import { escapeXml } from './xml';
 import { partialMD5 } from './md5';
 import { getBaseFilename } from './path';
 import { detectLanguage } from './lang';
@@ -80,12 +81,21 @@ interface Chapter {
   // split off by the segment regex) are merged into the preceding detected
   // chapter instead of becoming bogus TOC entries. See issue #4063.
   detected?: boolean;
+  preamble?: boolean;
 }
 
 interface Txt2EpubOptions {
   file: File;
   author?: string;
   language?: string;
+}
+
+// 8 is a mandatory break (also used for dash dividers). Only weaker breaks
+// need their literal newlines when a higher-threshold plan rejoins the text.
+interface TxtSegment {
+  text: string;
+  strength: number;
+  separator: string;
 }
 
 interface ExtractChapterOptions {
@@ -111,25 +121,32 @@ const HEADER_TEXT_MAX_BYTES = 128 * 1024;
 const ENCODING_HEAD_SAMPLE_BYTES = 64 * 1024;
 const ENCODING_MID_SAMPLE_BYTES = 8192;
 
-const escapeXml = (str: string) => {
-  if (!str) return '';
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-};
-
 export class TxtToEpubConverter {
   public async convert(options: Txt2EpubOptions): Promise<ConversionResult> {
-    if (options.file.size <= LARGE_TXT_THRESHOLD_BYTES) {
-      return await this.convertSmallFile(options);
-    }
-    return await this.convertLargeFile(options);
+    const { chapters, metadata } = await this.prepare(options);
+    const blob = await this.createEpub(chapters, metadata);
+    return {
+      file: new File([blob], metadata.bookTitle + '.epub'),
+      bookTitle: metadata.bookTitle,
+      chapterCount: chapters.length,
+      language: metadata.language,
+    };
   }
 
-  private async convertSmallFile(options: Txt2EpubOptions): Promise<ConversionResult> {
+  async readingEntries(file: File): Promise<Map<string, Blob>> {
+    const { chapters, metadata } = await this.prepare({ file });
+    return new Map(
+      Array.from(this.epubEntries(chapters, metadata), ([name, text]) => [name, new Blob([text])]),
+    );
+  }
+
+  private prepare(options: Txt2EpubOptions) {
+    return options.file.size <= LARGE_TXT_THRESHOLD_BYTES
+      ? this.convertSmallFile(options)
+      : this.convertLargeFile(options);
+  }
+
+  private async convertSmallFile(options: Txt2EpubOptions) {
     const { file: txtFile, author: providedAuthor, language: providedLanguage } = options;
 
     const fileContent = await txtFile.arrayBuffer();
@@ -141,7 +158,6 @@ export class TxtToEpubConverter {
 
     const filenameMeta = extractTxtFilenameMetadata(txtFile.name);
     const bookTitle = filenameMeta.title;
-    const fileName = `${bookTitle}.epub`;
 
     const fileHeader = txtContent.slice(0, 1024);
     const authorMatch =
@@ -179,16 +195,10 @@ export class TxtToEpubConverter {
       });
     }
 
-    const blob = await this.createEpub(chapters, metadata);
-    return {
-      file: new File([blob], fileName),
-      bookTitle,
-      chapterCount: chapters.length,
-      language,
-    };
+    return { chapters, metadata };
   }
 
-  private async convertLargeFile(options: Txt2EpubOptions): Promise<ConversionResult> {
+  private async convertLargeFile(options: Txt2EpubOptions) {
     const { file: txtFile, author: providedAuthor, language: providedLanguage } = options;
     const detectedEncoding = (await this.detectEncodingFromFile(txtFile)) || 'utf-8';
     const runtimeEncoding = this.resolveSupportedEncoding(detectedEncoding);
@@ -196,7 +206,6 @@ export class TxtToEpubConverter {
 
     const filenameMeta = extractTxtFilenameMetadata(txtFile.name);
     const bookTitle = filenameMeta.title;
-    const fileName = `${bookTitle}.epub`;
     const fileHeader = await this.readHeaderTextFromFile(
       txtFile,
       runtimeEncoding,
@@ -213,44 +222,17 @@ export class TxtToEpubConverter {
     const identifier = await partialMD5(txtFile);
     const metadata = { bookTitle, author, language, identifier };
 
-    const fallbackParagraphsPerChapter = 100;
-    let chapters = await this.extractChaptersFromFileBySegments(
+    const chapters = await this.extractChaptersFromFileBySegments(
       txtFile,
       runtimeEncoding,
       metadata,
       {
         linesBetweenSegments: 8,
-        fallbackParagraphsPerChapter,
+        fallbackParagraphsPerChapter: 100,
       },
     );
-
-    if (chapters.length === 0) {
-      throw new Error('No chapters detected.');
-    }
-
-    if (chapters.length <= 1) {
-      const probeChapterCount = await this.probeChapterCountFromFileBySegments(
-        txtFile,
-        runtimeEncoding,
-        metadata,
-        {
-          linesBetweenSegments: 7,
-          fallbackParagraphsPerChapter,
-        },
-      );
-      chapters = await this.extractChaptersFromFileBySegments(txtFile, runtimeEncoding, metadata, {
-        linesBetweenSegments: probeChapterCount > 1 ? 7 : 6,
-        fallbackParagraphsPerChapter,
-      });
-    }
-
-    const blob = await this.createEpub(chapters, metadata);
-    return {
-      file: new File([blob], fileName),
-      bookTitle,
-      chapterCount: chapters.length,
-      language,
-    };
+    if (!chapters.length) throw new Error('No chapters detected.');
+    return { chapters, metadata };
   }
 
   private extractChapters(
@@ -286,7 +268,7 @@ export class TxtToEpubConverter {
     for (const chapter of segmentChapters) {
       const previous = chapters[chapters.length - 1];
       if (!chapter.detected && previous?.detected) {
-        previous.content += chapter.content.replace(/^<h[1-6][^>]*>[\s\S]*?<\/h[1-6]>/, '');
+        previous.content += chapter.content;
       } else {
         chapters.push(chapter);
       }
@@ -319,41 +301,47 @@ export class TxtToEpubConverter {
     metadata: Metadata,
     option: ExtractChapterOptions,
   ): Promise<Chapter[]> {
-    const chapters: Chapter[] = [];
-    for await (const segment of this.iterateSegmentsFromFile(
-      txtFile,
-      encoding,
-      option.linesBetweenSegments,
-    )) {
-      const segmentChapters = this.extractChaptersFromSegment(
-        segment,
-        metadata,
-        option,
-        chapters.length,
-      );
-      this.appendSegmentChapters(chapters, segmentChapters);
-    }
-    return chapters;
-  }
+    const primary: Chapter[] = [];
+    const pending: TxtSegment[] = [];
+    const ambiguous: TxtSegment[][] = [];
 
-  private async probeChapterCountFromFileBySegments(
-    txtFile: File,
-    encoding: string,
-    metadata: Metadata,
-    option: ExtractChapterOptions,
-  ): Promise<number> {
-    let chapterCount = 0;
-    for await (const segment of this.iterateSegmentsFromFile(
-      txtFile,
-      encoding,
-      option.linesBetweenSegments,
-    )) {
-      chapterCount += this.probeChapterCountFromSegment(segment, metadata, option);
-      if (chapterCount > 1) {
-        return chapterCount;
+    const appendGroup = (group: TxtSegment[], chapters: Chapter[], threshold: number) => {
+      let text = '';
+      let unmerged = 0;
+      for (const part of group) {
+        text += part.text;
+        if (part.strength < threshold) {
+          text += part.separator;
+          continue;
+        }
+        const next = this.extractChaptersFromSegment(text, metadata, option, chapters.length);
+        unmerged += next.length;
+        this.appendSegmentChapters(chapters, next);
+        text = '';
+      }
+      return unmerged;
+    };
+
+    for await (const part of this.iterateSegmentsFromFile(txtFile, encoding)) {
+      pending.push(part);
+      if (part.strength < option.linesBetweenSegments) continue;
+      appendGroup(pending, primary, option.linesBetweenSegments);
+      if (primary.length <= 1) ambiguous.push(pending.splice(0));
+      else {
+        pending.length = 0;
+        ambiguous.length = 0;
       }
     }
-    return chapterCount;
+    if (primary.length !== 1 || !ambiguous.some((group) => group.length > 1)) return primary;
+    // Only an ambiguous one-chapter result needs the historic 7/6 choice.
+    // Reuse the boundaries discovered above, without rereading or resplitting the file.
+    const seven: Chapter[] = [];
+    let count = 0;
+    for (const group of ambiguous) count += appendGroup(group, seven, 7);
+    if (count > 1) return seven;
+    const six: Chapter[] = [];
+    for (const group of ambiguous) appendGroup(group, six, 6);
+    return six;
   }
 
   private async detectEncodingFromFile(file: File): Promise<string | undefined> {
@@ -456,85 +444,57 @@ export class TxtToEpubConverter {
     return decoder.decode(headerBytes).slice(0, maxChars).trim();
   }
 
-  private async *iterateSegmentsFromFile(
-    file: File,
-    encoding: string,
-    linesBetweenSegments: number,
-  ): AsyncGenerator<string> {
+  private async *iterateSegmentsFromFile(file: File, encoding: string): AsyncGenerator<TxtSegment> {
     const reader = file.stream().getReader();
     const decoder = new TextDecoder(encoding);
-    const segmentRegex = this.createSegmentRegex(linesBetweenSegments);
-    let pending = '';
+    const text: string[] = [];
+    const lineParts: string[] = [];
+    let breaks = 0;
+    let separator = '';
     let completed = false;
-
+    const take = (strength: number): TxtSegment => {
+      const part = { text: text.join(''), strength, separator: strength < 8 ? separator : '' };
+      text.length = 0;
+      return part;
+    };
     try {
-      while (true) {
+      while (!completed) {
         const { value, done } = await reader.read();
-        if (done) {
-          completed = true;
-          break;
+        completed = done;
+        const lines = decoder.decode(value, { stream: !done }).split('\n');
+        for (const [index, fragment] of lines.entries()) {
+          const ended = index < lines.length - 1;
+          lineParts.push(fragment);
+          if (!ended && !done) break;
+          let line = lineParts.join('');
+          lineParts.length = 0;
+          const crlf = ended && line.endsWith('\r');
+          if (crlf) line = line.slice(0, -1);
+          if (line || !ended) {
+            if (breaks >= 6) yield take(Math.min(breaks, 8));
+            else if (breaks) text.push(separator);
+            breaks = 0;
+            separator = '';
+          }
+          if (ended && line.endsWith('--------')) {
+            let end = line.length - 8;
+            while (end && line[end - 1] === '-') end--;
+            text.push(line.slice(0, end));
+            yield take(8);
+          } else {
+            if (line) text.push(line);
+            if (ended) {
+              breaks++;
+              if (breaks < 8) separator += crlf ? '\r\n' : '\n';
+            }
+          }
         }
-        if (!value) continue;
-        pending += decoder.decode(value, { stream: true });
-        const consumed = this.consumeCompleteSegments(pending, segmentRegex);
-        pending = consumed.pending;
-        for (const segment of consumed.segments) {
-          yield segment;
-        }
       }
-
-      pending += decoder.decode();
-      const consumed = this.consumeCompleteSegments(pending, segmentRegex);
-      for (const segment of consumed.segments) {
-        yield segment;
-      }
-      if (consumed.pending) {
-        yield consumed.pending;
-      }
+      yield take(8);
     } finally {
-      if (!completed) {
-        try {
-          await reader.cancel();
-        } catch {}
-      }
+      if (!completed) await reader.cancel().catch(() => {});
       reader.releaseLock();
     }
-  }
-
-  *iterateSegmentsFromTextChunks(
-    chunks: Iterable<string>,
-    linesBetweenSegments: number,
-  ): Generator<string> {
-    const segmentRegex = this.createSegmentRegex(linesBetweenSegments);
-    let pending = '';
-
-    for (const chunk of chunks) {
-      pending += chunk;
-      const consumed = this.consumeCompleteSegments(pending, segmentRegex);
-      pending = consumed.pending;
-      for (const segment of consumed.segments) {
-        yield segment;
-      }
-    }
-
-    if (pending) {
-      yield pending;
-    }
-  }
-
-  private consumeCompleteSegments(
-    pending: string,
-    segmentRegex: RegExp,
-  ): { segments: string[]; pending: string } {
-    const segments: string[] = [];
-    let match = segmentRegex.exec(pending);
-    while (match) {
-      segments.push(pending.slice(0, match.index));
-      pending = pending.slice(match.index + match[0].length);
-      segmentRegex.lastIndex = 0;
-      match = segmentRegex.exec(pending);
-    }
-    return { segments, pending };
   }
 
   private extractAuthorAndLanguage(
@@ -590,7 +550,7 @@ export class TxtToEpubConverter {
         const chunks = paragraphs.slice(i, i + fallbackParagraphsPerChapter);
         const formattedSegment = this.formatSegment(chunks.join('\n'));
         const title = `${chapterOffset + chapters.length + 1}`;
-        const content = `<h2>${title}</h2><p>${formattedSegment}</p>`;
+        const content = `<p>${formattedSegment}</p>`;
         chapters.push({ title, content, isVolume: false, detected: false });
       }
       return chapters;
@@ -608,11 +568,10 @@ export class TxtToEpubConverter {
         isVolume = /\b(Part|Volume|Book)\b/i.test(title);
       }
 
-      const headTitle = isVolume ? `<h1>${title}</h1>` : `<h2>${title}</h2>`;
       const formattedSegment = this.formatSegment(content);
       segmentChapters.push({
-        title: escapeXml(title),
-        content: `${headTitle}<p>${formattedSegment}</p>`,
+        title,
+        content: `<p>${formattedSegment}</p>`,
         isVolume,
         detected: true,
       });
@@ -626,8 +585,9 @@ export class TxtToEpubConverter {
         initialContent.slice(0, 16);
       const formattedSegment = this.formatSegment(initialContent);
       segmentChapters.unshift({
-        title: escapeXml(segmentTitle),
-        content: `<h3></h3><p>${formattedSegment}</p>`,
+        title: segmentTitle,
+        preamble: true,
+        content: `<p>${formattedSegment}</p>`,
         isVolume: false,
         detected: false,
       });
@@ -801,12 +761,18 @@ export class TxtToEpubConverter {
   private async createEpub(chapters: Chapter[], metadata: Metadata): Promise<Blob> {
     await configureZip();
     const { BlobWriter, TextReader, ZipWriter } = await import('@zip.js/zip.js');
-    const { bookTitle, author, language, identifier } = metadata;
-
     const zipWriter = new ZipWriter(new BlobWriter('application/epub+zip'), {
       extendedTimestamp: false,
     });
-    await zipWriter.add('mimetype', new TextReader('application/epub+zip'), zipWriteOptions);
+    for (const [name, content] of this.epubEntries(chapters, metadata)) {
+      await zipWriter.add(name, new TextReader(content), zipWriteOptions);
+    }
+    return await zipWriter.close();
+  }
+
+  private *epubEntries(chapters: Chapter[], metadata: Metadata): Generator<[string, string]> {
+    const { bookTitle, author, language, identifier } = metadata;
+    yield ['mimetype', 'application/epub+zip'];
 
     // Add META-INF/container.xml
     const containerXml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -816,7 +782,7 @@ export class TxtToEpubConverter {
       </rootfiles>
     </container>`.trim();
 
-    await zipWriter.add('META-INF/container.xml', new TextReader(containerXml), zipWriteOptions);
+    yield ['META-INF/container.xml', containerXml];
 
     // Create navigation points for TOC
     let isNested = false;
@@ -830,7 +796,7 @@ export class TxtToEpubConverter {
       }
       navPoints +=
         `<navPoint id="navPoint-${id}" playOrder="${playOrder}">\n` +
-        `<navLabel><text>${chapters[i]!.title}</text></navLabel>\n` +
+        `<navLabel><text>${escapeXml(chapters[i]!.title)}</text></navLabel>\n` +
         `<content src="./OEBPS/${id}.xhtml" />\n`;
       if (chapters[i]!.isVolume && !isNested) {
         isNested = !isNested;
@@ -862,7 +828,7 @@ export class TxtToEpubConverter {
       </navMap>
     </ncx>`.trim();
 
-    await zipWriter.add('toc.ncx', new TextReader(tocNcx), zipWriteOptions);
+    yield ['toc.ncx', tocNcx];
 
     // Create manifest and spine items
     const manifest = chapters
@@ -888,27 +854,32 @@ export class TxtToEpubConverter {
       p { text-indent: 2em; margin: 0; }
     `;
 
-    await zipWriter.add('style.css', new TextReader(css), zipWriteOptions);
+    yield ['style.css', css];
 
     // Add chapter files
     for (let i = 0; i < chapters.length; i++) {
       const chapter = chapters[i]!;
+      const title = escapeXml(chapter.title);
+      const tag = chapter.preamble ? 'h3' : chapter.isVolume ? 'h1' : 'h2';
+      // Promote the first paragraph when it supplied the entire preamble title.
+      // Keep all of its text if the TOC uses only an abbreviated label.
+      const firstParagraph = `<p>${title}</p>`;
+      const body =
+        chapter.preamble && chapter.content.startsWith(firstParagraph)
+          ? chapter.content.slice(firstParagraph.length)
+          : chapter.content;
       const lang = language;
       const chapterContent = `<?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
         <html xmlns="http://www.w3.org/1999/xhtml" lang="${lang}" xml:lang="${lang}">
           <head>
-            <title>${chapter.title}</title>
+            <title>${title}</title>
             <link rel="stylesheet" type="text/css" href="../style.css"/>
           </head>
-          <body>${chapter.content}</body>
+          <body><${tag}>${title}</${tag}>${body}</body>
         </html>`.trim();
 
-      await zipWriter.add(
-        `OEBPS/chapter${i + 1}.xhtml`,
-        new TextReader(chapterContent),
-        zipWriteOptions,
-      );
+      yield [`OEBPS/chapter${i + 1}.xhtml`, chapterContent];
     }
 
     const tocManifest = `<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>`;
@@ -933,9 +904,7 @@ export class TxtToEpubConverter {
         </spine>
       </package>`.trim();
 
-    await zipWriter.add('content.opf', new TextReader(contentOpf), zipWriteOptions);
-
-    return await zipWriter.close();
+    yield ['content.opf', contentOpf];
   }
 
   private detectEncoding(buffer: ArrayBuffer): string | undefined {

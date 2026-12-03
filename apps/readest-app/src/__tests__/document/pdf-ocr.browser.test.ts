@@ -149,7 +149,12 @@ describe('real scanned PDF plus local Vision word boxes', () => {
         v.renderer.getContents().find((item) => item.index === 1)!.overlayer as Overlayer
       ).element.querySelectorAll('g[fill="#d6c9a8"] > path, g[fill="#d6c9a8"] > rect').length,
     ).toBeGreaterThan(0);
+    const initialLayer = v.renderer.getContents().find((item) => item.index === 1)!.overlayer;
+    const initialRect = range.getBoundingClientRect();
     v.renderer.setAttribute('scale-factor', '125');
+    await expect
+      .poll(() => v.renderer.getContents().find((item) => item.index === 1)?.overlayer)
+      .not.toBe(initialLayer);
     await expect
       .poll(() => {
         const current = v.renderer.getContents().find((item) => item.index === 1);
@@ -169,6 +174,23 @@ describe('real scanned PDF plus local Vision word boxes', () => {
         { timeout: 5000 },
       )
       .toBeGreaterThan(0);
+    const shown: string[] = [];
+    v.addEventListener('show-annotation', (e) => shown.push((e as CustomEvent).detail.value));
+    const click = (rect: DOMRect) =>
+      doc.body.dispatchEvent(
+        new MouseEvent('click', {
+          bubbles: true,
+          clientX: rect.x + rect.width / 2,
+          clientY: rect.y + rect.height / 2,
+        }),
+      );
+    click(v.resolveCFI(cfi).anchor(doc).getBoundingClientRect());
+    expect(shown).toEqual([cfi]);
+    const resized = v.resolveCFI(cfi).anchor(doc).getBoundingClientRect();
+    if (initialRect.bottom < resized.top || initialRect.right < resized.left) {
+      click(initialRect);
+      expect(shown).toEqual([cfi]);
+    }
     await v.goTo(3);
     doc = v.renderer.getContents().find((item) => item.index === 3)!.doc;
     const nativeNode = doc.querySelector('.textLayer span')!.firstChild!;

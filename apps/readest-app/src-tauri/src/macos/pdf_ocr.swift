@@ -460,6 +460,25 @@ func recognizeEmbeddedImage(source: URL, output: URL) throws {
 #if !PDF_OCR_TEST
 do {
     var args = CommandLine.arguments
+    if args.count == 4 && args[1] == "--thumbnail" {
+        Thread.current.qualityOfService = .background
+        guard let index = Int(args[2]), let width = Int(args[3]), (1...1200).contains(width),
+              let document = PDFDocument(url: URL(fileURLWithPath: "/dev/fd/0")),
+              index >= 0, index < document.pageCount, let page = document.page(at: index)
+        else { exit(2) }
+        let bounds = try recognitionBounds(page)
+        let scale = min(CGFloat(width) / bounds.width, CGFloat(width * 2) / bounds.height)
+        let size = NSSize(width: max(1, ceil(bounds.width * scale)),
+                          height: max(1, ceil(bounds.height * scale)))
+        let image = page.thumbnail(of: size, for: .cropBox)
+        var rect = CGRect(origin: .zero, size: image.size)
+        guard let pixels = image.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+              let bytes = NSBitmapImageRep(cgImage: pixels)
+                .representation(using: .jpeg, properties: [.compressionFactor: 0.82])
+        else { exit(2) }
+        FileHandle.standardOutput.write(bytes)
+        exit(0)
+    }
     if args.count == 4 && args[1] == "--image" {
         try recognizeEmbeddedImage(source: URL(fileURLWithPath: args[2]), output: URL(fileURLWithPath: args[3]))
         exit(0)

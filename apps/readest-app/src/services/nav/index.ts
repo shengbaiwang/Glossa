@@ -1,3 +1,4 @@
+import { measureReadingText } from 'foliate-js/progress.js';
 import { ConvertChineseVariant } from '@/types/book';
 import { BookDoc, SectionFragment, TOCItem } from '@/libs/document';
 import { initSimpleCC, runSimpleCC } from '@/utils/simplecc';
@@ -72,11 +73,14 @@ export type { SectionFragment };
 // -----------------------------------------------------------------------------
 
 // v5: invalidate old chapter-start fallback CFIs for the shared chapter index.
-export const BOOK_NAV_VERSION = 5;
+// v6: recompute missing or ambiguous targets in EPUBs with literal % and # entries.
+// v7: section and fragment locations use reading characters.
+export const BOOK_NAV_VERSION = 7;
 
 export interface BookNavSection {
+  readingSize?: number;
   id: string;
-  fragments: SectionFragment[];
+  fragments?: SectionFragment[];
 }
 
 export interface BookNav {
@@ -128,7 +132,7 @@ export const updateToc = async (bookDoc: BookDoc, convertChineseVariant: Convert
 /**
  * Compute a per-book navigation artifact from a freshly opened BookDoc.
  * Expensive: for each referenced section, loads the HTML text and parses the
- * XHTML DOM to compute per-fragment CFIs (via CFI.joinIndir) and byte-size
+ * XHTML DOM to compute per-fragment CFIs (via CFI.joinIndir) and reading-character
  * offsets between TOC-fragment anchors. Intended to run on cache miss; the
  * result is persisted to Books/{hash}/nav.json and replayed via
  * hydrateBookNav on subsequent opens.
@@ -139,7 +143,7 @@ export const computeBookNav = async (
 ): Promise<BookNav> => {
   assertNavActive(options.signal);
   const tocClone = cloneTocItems(bookDoc.toc ?? []);
-  const sections: Record<string, BookNavSection> = {};
+  const sections: Record<string, BookNavSection> = Object.create(null);
   const enrichedNav = await enrichTocFromNavElements(bookDoc, tocClone, options);
   assertNavActive(options.signal);
 
@@ -150,11 +154,10 @@ export const computeBookNav = async (
   // Computation must not mutate live sections while a reader is using them.
   // Only hydration of a completed, current result publishes derived locations.
   const bookSections = (bookDoc.sections ?? []).map((section) => ({ ...section }));
-  if (!tocClone.length || !bookSections.length) {
+  if (!bookSections.length) {
     return { version: BOOK_NAV_VERSION, toc: tocClone, sections };
   }
 
-  const sectionMap = new Map(bookSections.map((s) => [s.id, s]));
   const allItems = collectAllTocItems(tocClone);
   const groups = groupItemsBySection(bookDoc, allItems);
   const splitHref = (href: string) => bookDoc.splitTOCHref(href);
@@ -169,46 +172,26 @@ export const computeBookNav = async (
   // failure mode that drove this cap.
   type SectionEntry = [string, BookNavSection];
   const taskOutcomes = await runWithConcurrency(
-    Array.from(groups.entries()),
+    bookSections,
     options.background ? 4 : NAV_BUILD_CONCURRENCY,
-    async ([sectionId, { base, fragments }]): Promise<SectionEntry | null> => {
+    async (section): Promise<SectionEntry | null> => {
       await yieldNavBuild(options);
-      const section = sectionMap.get(sectionId);
-      if (!section || fragments.length === 0) return null;
-      if (!section.loadText) return null;
-
-      // Issue both the raw-text and DOM-parse loads concurrently within
-      // this section. makeZipLoader's in-flight loadText dedupe (see
-      // libs/document.ts) collapses these onto a single zip inflate when
-      // both await the same href in the same microtask span, so the cost
-      // is one read + one parse, not two reads.
-      const contentP = section.loadText();
-      const docP = section.createDocument().catch((e: unknown) => {
-        console.warn(`Failed to parse section ${sectionId} for fragment CFIs:`, e);
-        return null;
-      });
-      const [content, doc] = await Promise.all([contentP, docP]);
+      const doc = await section.createDocument();
       assertNavActive(options.signal);
-      if (!content) return null;
-      if (!doc) return null;
-
-      const sectionFragments = buildSectionFragments(
-        section,
-        fragments,
-        base,
-        content,
-        doc,
-        splitHref,
-      );
-      if (sectionFragments.length === 0) return null;
-      return [sectionId, { id: sectionId, fragments: sectionFragments }];
+      if (!doc?.documentElement || doc.querySelector('parsererror')) return null;
+      const { size, offsets } = measureReadingText(doc);
+      const group = groups.get(section.id);
+      const fragments = group?.fragments.length
+        ? buildSectionFragments(section, group.fragments, offsets, doc, splitHref)
+        : undefined;
+      return [section.id, { id: section.id, readingSize: size, fragments }];
     },
   );
   assertNavActive(options.signal);
 
   for (const outcome of taskOutcomes) {
     if ('error' in outcome) {
-      const [sectionId] = outcome.item;
+      const sectionId = outcome.item.id;
       console.warn(`Failed to build section ${sectionId} for fragment CFIs:`, outcome.error);
       continue;
     }
@@ -220,6 +203,7 @@ export const computeBookNav = async (
 
   // Bake against private section copies; a cancelled build cannot publish.
   for (const section of bookSections) {
+    section.readingSize = sections[section.id]?.readingSize;
     section.fragments = sections[section.id]?.fragments;
   }
   bakeLocationsAndCfis(tocClone, bookSections, splitHref);
@@ -241,7 +225,10 @@ export const hydrateBookNav = (bookDoc: BookDoc, bookNav: BookNav): void => {
   bookDoc.toc = cloneTocItems(bookNav.toc);
   const bookSections = bookDoc.sections ?? [];
   for (const section of bookSections) {
-    const cached = bookNav.sections[section.id];
+    const cached = Object.hasOwn(bookNav.sections, section.id)
+      ? bookNav.sections[section.id]
+      : undefined;
+    section.readingSize = cached?.readingSize;
     if (cached?.fragments?.length) {
       section.fragments = cloneSectionFragments(cached.fragments);
     } else {

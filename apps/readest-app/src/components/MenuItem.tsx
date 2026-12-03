@@ -21,6 +21,7 @@ interface MenuItemProps {
   children?: React.ReactNode;
   siblings?: React.ReactNode;
   detailsOpen?: boolean;
+  mountOnExpand?: boolean;
   onClick?: () => void;
   setIsDropdownOpen?: (isOpen: boolean) => void;
 }
@@ -41,6 +42,7 @@ const MenuItem: React.FC<MenuItemProps> = ({
   children,
   siblings,
   detailsOpen = false,
+  mountOnExpand = false,
   onClick,
   setIsDropdownOpen,
 }) => {
@@ -152,7 +154,7 @@ const MenuItem: React.FC<MenuItemProps> = ({
             >
               {buttonContent}
             </summary>
-            {children}
+            {(!mountOnExpand || isDetailsOpen) && children}
           </details>
         </li>
       </ul>

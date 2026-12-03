@@ -3,6 +3,8 @@ import { initSimpleCC, runSimpleCC } from '@/utils/simplecc';
 
 export const simpleccTransformer: Transformer = {
   name: 'simplecc',
+  enabled: (ctx) =>
+    !!ctx.viewSettings.convertChineseVariant && ctx.viewSettings.convertChineseVariant !== 'none',
 
   transform: async (ctx) => {
     const convertChineseVariant = ctx.viewSettings.convertChineseVariant;

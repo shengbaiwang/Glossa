@@ -40,7 +40,7 @@ minisign-verify = "0.2"
 log = "0.4"
 thiserror = "2"
 walkdir = "2"
-tokio = { version = "1", features = ["fs"] }
+tokio = { version = "1", features = ["fs", "process", "sync", "macros"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 futures-util = "0.3"
 futures = "0.3.31"

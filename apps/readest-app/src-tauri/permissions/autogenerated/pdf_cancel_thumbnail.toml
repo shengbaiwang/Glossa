@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pdf-cancel-thumbnail"
+description = "Enables the pdf_cancel_thumbnail command without any pre-configured scope."
+commands.allow = ["pdf_cancel_thumbnail"]
+
+[[permission]]
+identifier = "deny-pdf-cancel-thumbnail"
+description = "Denies the pdf_cancel_thumbnail command without any pre-configured scope."
+commands.deny = ["pdf_cancel_thumbnail"]

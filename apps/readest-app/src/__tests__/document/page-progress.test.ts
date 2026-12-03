@@ -221,3 +221,29 @@ describe('PageProgress', () => {
     });
   });
 });
+
+it('weights sections and fragment offsets by visible Unicode characters', async () => {
+  const { measureReadingText, SectionProgress } = await import('foliate-js/progress.js');
+  const doc = createHTML(
+    '<p>甲 𠀀</p><svg><text>noise</text></svg><i hidden>藏</i><p id="b">A B</p>',
+  );
+  const { size, offsets } = measureReadingText(doc);
+  expect(size).toBe(4);
+  const svg = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg"><text>diagram</text></svg>', 'image/svg+xml');
+  expect(measureReadingText(svg).size).toBe(0);
+  expect(offsets.get(doc.getElementById('b'))).toBe(2);
+  const progress = new SectionProgress(
+    [
+      { size: 100, readingSize: 4 },
+      { size: 9000, readingSize: 4 },
+    ],
+    1,
+    1,
+  );
+  expect(progress.getProgress(1, 0).fraction).toBe(0.5);
+  expect(progress.getSection(0.5)).toEqual([1, 0]);
+  const images = new SectionProgress([{ readingSize: 0 }, { readingSize: 0 }], 1, 1);
+  expect(images.getSection(0.75)).toEqual([1, 0.5]);
+  expect(images.getProgress(1, 0.5)).toMatchObject({ fraction: 0.75, location: { total: 0 } });
+  expect(progress.getSection(1 - Number.EPSILON / 2)[0]).toBe(1);
+});

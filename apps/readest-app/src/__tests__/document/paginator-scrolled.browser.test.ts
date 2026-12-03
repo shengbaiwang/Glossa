@@ -86,6 +86,59 @@ describe('Paginator scrolled mode (browser)', () => {
     }
   });
 
+  it('evicts distant history without moving the visible text over 36 chapters', async () => {
+    const source = Array.from(
+      { length: 40 },
+      (_, i) =>
+        '# Chapter ' +
+        i +
+        '\n\n' +
+        ('Text with fractional line heights. '.repeat(10) + '\n\n').repeat(10),
+    ).join('\n');
+    const { book: longBook } = await new DocumentLoader(new File([source], 'long.md')).open();
+    paginator = createPaginator();
+    paginator.open(longBook);
+    paginator.setAttribute('flow', 'scrolled');
+    const stabilized = waitForStabilized(paginator);
+    await paginator.goTo({ index: 0 });
+    await stabilized;
+    const container = paginator.shadowRoot!.getElementById('container')!;
+    let peak = container.childElementCount;
+    const observer = new MutationObserver(() => {
+      peak = Math.max(peak, container.childElementCount);
+    });
+    observer.observe(container, { childList: true });
+    try {
+      for (let index = 1; index <= 36; index++) {
+        const chapter = () => paginator.getContents().find((c) => c.index === index)?.doc;
+        await expect.poll(() => chapter()?.body?.querySelector('p'), { interval: 20 }).toBeTruthy();
+        const frame = chapter()!.defaultView!.frameElement!;
+        const top = () => frame.getBoundingClientRect().top;
+        const destination = () =>
+          paginator.containerPosition + top() - container.getBoundingClientRect().top + 80;
+        // The iframe receives its document before pagination gives the chapter
+        // its scroll extent. Wait until the requested offset is reachable.
+        await expect
+          .poll(() => container.scrollHeight - container.clientHeight >= destination(), {
+            interval: 20,
+            timeout: 4000,
+          })
+          .toBe(true);
+        paginator.containerPosition = destination();
+        const before = top();
+        await expect
+          .poll(() => paginator.primaryIndex, { interval: 20, timeout: 4000 })
+          .toBe(index);
+        expect(top()).toBe(before);
+      }
+      expect(peak).toBeLessThanOrEqual(8);
+      expect(paginator.getContents().some((s) => s.index === 1)).toBe(false);
+    } finally {
+      observer.disconnect();
+      await longBook.destroy?.();
+    }
+  }, 45000);
+
   it('should support flow=scrolled attribute', async () => {
     paginator = createPaginator();
     paginator.open(book);

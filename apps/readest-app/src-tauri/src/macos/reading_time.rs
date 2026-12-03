@@ -51,6 +51,33 @@ struct Tracker {
 }
 
 impl Tracker {
+    fn snapshot(&mut self, label: &str, now: Instant) -> Snapshot {
+        // Ack and enable can reach this point without advancing the tracker.
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|span| now.saturating_duration_since(span.cursor) > MAX_UNOBSERVED)
+        {
+            self.active = None;
+        }
+        let active = self.active.as_ref();
+        Snapshot {
+            active_session_id: active
+                .filter(|span| span.window == label)
+                .map(|span| span.session.session_id.clone()),
+            active_span: active.map(|span| ActiveSpan {
+                session_id: span.session.session_id.clone(),
+                book_hash: span.session.book_hash.clone(),
+                start_ms: span.wall_ms,
+                duration_ms: now
+                    .min(span.deadline)
+                    .saturating_duration_since(span.cursor)
+                    .as_millis() as u64,
+            }),
+            intervals: self.pending.iter().take(128).cloned().collect(),
+        }
+    }
+
     fn advance(&mut self, now: Instant, wall: u64, stop: bool) {
         let Some(span) = self.active.as_mut() else {
             return;
@@ -367,7 +394,17 @@ pub enum Activity {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ActiveSpan {
+    session_id: String,
+    book_hash: String,
+    start_ms: u64,
+    duration_ms: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    active_span: Option<ActiveSpan>,
     active_session_id: Option<String>,
     intervals: Vec<Interval>,
 }
@@ -430,15 +467,12 @@ pub async fn reading_time(window: WebviewWindow, activity: Activity) -> Result<S
                     tracker.advance(now, wall_ms(), hidden_owner);
                 }
             }
+            let snapshot = tracker.snapshot(label, now);
             if tracker.active.is_some() && !tracker.timer_running {
                 tracker.timer_running = true;
                 run_checkpoint_timer(reader.app_handle().clone());
             }
-            let active = tracker.active.as_ref().filter(|span| span.window == label);
-            let _ = tx.try_send(Snapshot {
-                active_session_id: active.map(|span| span.session.session_id.clone()),
-                intervals: tracker.pending.iter().take(128).cloned().collect(),
-            });
+            let _ = tx.try_send(snapshot);
         })
         .map_err(|err| err.to_string())?;
     let mut rx = rx;
@@ -476,6 +510,39 @@ mod tests {
     }
 
     #[test]
+    fn live_snapshot_follows_the_cursor_without_flushing_or_claiming_another_window() {
+        let mut tracker = Tracker::default();
+        let start = Instant::now();
+        tracker.signal("reader-a", 1, session("a"), start, 1000);
+        for seconds in [0, 1, 14] {
+            let snapshot = tracker.snapshot("settings", start + Duration::from_secs(seconds));
+            assert!(snapshot.active_session_id.is_none());
+            let span = snapshot.active_span.unwrap();
+            assert_eq!(span.session_id, "a");
+            assert_eq!(span.book_hash, "a");
+            assert_eq!(span.start_ms, 1000);
+            assert_eq!(span.duration_ms, seconds * 1000);
+            assert!(snapshot.intervals.is_empty());
+        }
+        let boundary = start + CHECKPOINT;
+        tracker.advance(boundary, 16000, false);
+        let snapshot = tracker.snapshot("reader-a", boundary);
+        assert_eq!(snapshot.active_session_id.as_deref(), Some("a"));
+        assert_eq!(snapshot.intervals.len(), 1);
+        let span = snapshot.active_span.unwrap();
+        assert_eq!((span.start_ms, span.duration_ms), (16000, 0));
+        tracker.advance(boundary, 16000, true);
+        assert!(tracker.snapshot("reader-a", boundary).active_span.is_none());
+        tracker.signal("reader-a", 1, session("b"), boundary, 16000);
+        let stale = tracker.snapshot(
+            "reader-a",
+            boundary + MAX_UNOBSERVED + Duration::from_millis(1),
+        );
+        assert!(stale.active_span.is_none() && stale.active_session_id.is_none());
+        assert!(tracker.active.is_none());
+    }
+
+    #[test]
     fn expires_at_two_minutes_and_does_not_backfill() {
         let mut tracker = Tracker::default();
         let start = Instant::now();
@@ -489,7 +556,10 @@ mod tests {
         }
         assert!(tracker.active.is_some());
         tracker.advance(start + Duration::from_secs(120), 120 * 1_000, false);
-        assert!(tracker.active.is_none());
+        assert!(tracker
+            .snapshot("reader-a", start + IDLE)
+            .active_span
+            .is_none());
         assert_eq!(elapsed(&tracker), 120_000);
 
         let resumed = start + Duration::from_secs(600);

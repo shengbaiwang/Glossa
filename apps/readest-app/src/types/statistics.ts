@@ -1,9 +1,12 @@
-export interface ReadingInterval {
-  id: string;
+export interface ActiveReadingSpan {
   sessionId: string;
   bookHash: string;
   startMs: number;
   durationMs: number;
+}
+
+export interface ReadingInterval extends ActiveReadingSpan {
+  id: string;
 }
 
 // KOReader-compatible reading-statistics types.

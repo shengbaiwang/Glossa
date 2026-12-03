@@ -8,8 +8,9 @@ const DOCTYPE_XHTML11 = `<!DOCTYPE html PUBLIC
 
 export const sanitizerTransformer: Transformer = {
   name: 'sanitizer',
+  enabled: (ctx) => !ctx.viewSettings.allowScript,
 
-  transform: async (ctx) => {
+  transform: (ctx) => {
     const allowScript = ctx.viewSettings.allowScript;
     if (allowScript) return ctx.content;
 

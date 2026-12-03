@@ -37,6 +37,7 @@ mod mobi_parser;
 mod nightly_update;
 mod parser_common;
 mod pdf_cache_ownership;
+mod pdf_thumbnail;
 mod pdf_enhancement;
 mod range_file;
 mod sentry_config;
@@ -488,6 +489,8 @@ pub fn run() {
             epub_parser::parse_epub_full,
             mobi_parser::parse_mobi_metadata,
             mobi_parser::extract_mobi_cover_full,
+            pdf_thumbnail::pdf_thumbnail,
+            pdf_thumbnail::pdf_cancel_thumbnail,
             pdf_enhancement::pdf_open_cache,
             pdf_enhancement::pdf_release_source_session,
             pdf_enhancement::pdf_purge_book,

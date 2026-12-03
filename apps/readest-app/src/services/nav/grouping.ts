@@ -94,9 +94,10 @@ export const groupTocSubitems = (bookDoc: BookDoc, items: TOCItem[]): void => {
     const groupedBySection = groupBySection(item.subitems);
     if (groupedBySection.size <= 3) continue;
 
+    const [parentSection, parentFragment] = splitHref(item.href);
     const newSubitems: TOCItem[] = [];
     for (const [sectionId, subitems] of groupedBySection.entries()) {
-      if (item.href === sectionId) {
+      if (!parentFragment && parentSection === sectionId) {
         newSubitems.push(...subitems);
         continue;
       }

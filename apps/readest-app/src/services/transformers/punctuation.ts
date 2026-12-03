@@ -35,8 +35,9 @@ const quotationsMapHans2Hant = {
 
 export const punctuationTransformer: Transformer = {
   name: 'punctuation',
+  enabled: (ctx) => !!ctx.viewSettings.replaceQuotationMarks,
 
-  transform: async (ctx) => {
+  transform: (ctx) => {
     if (!ctx.viewSettings.replaceQuotationMarks) return ctx.content;
 
     let result = ctx.content;

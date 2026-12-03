@@ -1,19 +1,20 @@
 import { availableTransformers } from './transformers';
 import { TransformContext } from './transformers/types';
 
-export const transformContent = async (ctx: TransformContext): Promise<string> => {
-  let transformed = ctx.content;
+const byName = new Map(availableTransformers.map((transformer) => [transformer.name, transformer]));
 
-  const activeTransformers = ctx.transformers
-    .map((name) => availableTransformers.find((transformer) => transformer.name === name))
-    .filter((transformer) => !!transformer);
-  for (const transformer of activeTransformers) {
+export const transformContent = async (ctx: TransformContext): Promise<string> => {
+  const current = { ...ctx };
+  for (const name of ctx.transformers) {
+    const transformer = byName.get(name);
+    if (!transformer) continue;
     try {
-      transformed = await transformer.transform({ ...ctx, content: transformed });
+      if (transformer.enabled && !transformer.enabled(current)) continue;
+      const result = transformer.transform(current);
+      current.content = typeof result === 'string' ? result : await result;
     } catch (error) {
-      console.warn(`Error in transformer ${transformer.name}:`, error);
+      console.warn(`Error in transformer ${name}:`, error);
     }
   }
-
-  return transformed;
+  return current.content;
 };

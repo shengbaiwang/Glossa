@@ -4,7 +4,7 @@ import type { Transformer } from './types';
 export const languageTransformer: Transformer = {
   name: 'language',
 
-  transform: async (ctx) => {
+  transform: (ctx) => {
     const primaryLanguage = ctx.primaryLanguage;
     let result = ctx.content;
     const attrsMatch = result.match(/<html\b([^>]*)>/i);
@@ -16,11 +16,10 @@ export const languageTransformer: Transformer = {
       const langMatch = attrs.match(langRegex);
       const docLang = langMatch?.[1] || xmlLangMatch?.[1];
       if (!isValidLang(docLang) || !isSameLang(docLang, primaryLanguage)) {
-        const mainContent = result.replace(/<[^>]+>/g, ' ');
         const lang =
           isValidLang(primaryLanguage) && primaryLanguage !== 'en'
             ? primaryLanguage
-            : detectLanguage(mainContent);
+            : detectLanguage(result.replace(/<[^>]+>/g, ' '));
         const languageInfo = getLanguageInfo(lang || '');
         const newLangAttr = ` lang="${lang}"`;
         const newXmlLangAttr = ` xml:lang="${lang}"`;

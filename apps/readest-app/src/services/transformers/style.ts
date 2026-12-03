@@ -59,6 +59,7 @@ const adaptFontColorAttributes = (html: string, dark: DarkPalette): string =>
 
 export const styleTransformer: Transformer = {
   name: 'style',
+  enabled: (ctx) => !ctx.isFixedLayout && /style|<font\b/i.test(ctx.content),
 
   transform: async (ctx) => {
     let result = ctx.content;

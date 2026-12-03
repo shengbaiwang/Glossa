@@ -35,10 +35,6 @@ type TxtConverterFlowPrivateAPI = TxtConverterPrivateAPI & {
     metadata: TestMetadata,
     option: { linesBetweenSegments: number; fallbackParagraphsPerChapter: number },
   ): number;
-  iterateSegmentsFromTextChunks(
-    chunks: Iterable<string>,
-    linesBetweenSegments: number,
-  ): Generator<string>;
   detectEncodingFromFile(file: File): Promise<string | undefined>;
   extractChaptersFromFileBySegments(
     file: File,
@@ -46,12 +42,6 @@ type TxtConverterFlowPrivateAPI = TxtConverterPrivateAPI & {
     metadata: TestMetadata,
     option: { linesBetweenSegments: number; fallbackParagraphsPerChapter: number },
   ): Promise<TestChapter[]>;
-  probeChapterCountFromFileBySegments(
-    file: File,
-    encoding: string,
-    metadata: TestMetadata,
-    option: { linesBetweenSegments: number; fallbackParagraphsPerChapter: number },
-  ): Promise<number>;
 };
 
 const getBufferSize = (input?: BufferSource): number => {
@@ -155,7 +145,7 @@ describe('TxtToEpubConverter', () => {
     const chapters: TestChapter[] = [
       {
         title: 'Chapter 1',
-        content: '<h2>Chapter 1</h2><p>Hello world</p>',
+        content: '<p>Hello world</p>',
         isVolume: false,
       },
     ];
@@ -183,56 +173,49 @@ describe('TxtToEpubConverter', () => {
     }
   });
 
-  it('iterateSegmentsFromTextChunks should split by 8 newlines across chunk boundaries', () => {
-    const converter = new TxtToEpubConverter() as unknown as TxtConverterFlowPrivateAPI;
-    const chunks = ['Segment A\n\n\n\n', '\n\n\n\nSegment B'];
-
-    const segments = Array.from(converter.iterateSegmentsFromTextChunks(chunks, 8));
-
-    expect(segments).toEqual(['Segment A', 'Segment B']);
+  it('preserves mixed CRLF and dash boundaries split across byte chunks', async () => {
+    const converter = new TxtToEpubConverter();
+    const text = '甲' + '\r\n'.repeat(7) + '乙--------\r\n丙';
+    const bytes = new TextEncoder().encode(text);
+    const file = new File([bytes], 'book.txt');
+    Object.defineProperty(file, 'stream', {
+      value: () =>
+        new ReadableStream({
+          start(controller) {
+            for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+            controller.close();
+          },
+        }),
+    });
+    const parts = [];
+    for await (const part of converter['iterateSegmentsFromFile'](file, 'utf-8')) parts.push(part);
+    expect(parts.map((p) => [p.text, p.strength])).toEqual([
+      ['甲', 7],
+      ['乙', 8],
+      ['丙', 8],
+    ]);
   });
 
   it('convert should use chunked path for large files without calling file.arrayBuffer', async () => {
     const converter = new TxtToEpubConverter() as unknown as TxtConverterFlowPrivateAPI;
-    const calls: number[] = [];
-    let arrayBufferCalled = false;
-    const backingBlob = new Blob(['Header line\n\n\n\n\n\n\n\nChapter content']);
-
+    let streams = 0;
+    const backing = new Blob(['First part' + '\n'.repeat(7) + 'Second part']);
     const largeFile = {
       name: 'large.txt',
       size: 9 * 1024 * 1024,
-      slice: (start?: number, end?: number) => backingBlob.slice(start, end),
-      stream: () => backingBlob.stream(),
-      arrayBuffer: async () => {
-        arrayBufferCalled = true;
-        throw new Error('large path should not call file.arrayBuffer');
+      slice: (start?: number, end?: number) => backing.slice(start, end),
+      stream: () => {
+        streams++;
+        return backing.stream();
+      },
+      arrayBuffer: () => {
+        throw new Error('unexpected whole-file read');
       },
     } as unknown as File;
-
     converter.detectEncodingFromFile = async () => 'utf-8';
     converter.createEpub = async () => new Blob();
-    converter.extractChaptersFromFileBySegments = async (_, __, ___, option) => {
-      calls.push(option.linesBetweenSegments);
-      if (option.linesBetweenSegments === 8) {
-        return [{ title: 'Only', content: 'c', isVolume: false }];
-      }
-      if (option.linesBetweenSegments === 7) {
-        return [
-          { title: 'A', content: 'a', isVolume: false },
-          { title: 'B', content: 'b', isVolume: false },
-        ];
-      }
-      return [{ title: 'Fallback', content: 'f', isVolume: false }];
-    };
-    converter.probeChapterCountFromFileBySegments = async (_, __, ___, option) => {
-      calls.push(option.linesBetweenSegments);
-      return 2;
-    };
-
     const result = await converter.convert({ file: largeFile });
-
-    expect(arrayBufferCalled).toBe(false);
-    expect(calls).toEqual([8, 7, 7]);
+    expect(streams).toBe(1);
     expect(result.chapterCount).toBe(2);
   });
 
@@ -315,19 +298,13 @@ describe('TxtToEpubConverter', () => {
   });
 
   it('iterateSegmentsFromFile should cancel stream on early return', async () => {
-    const converter = new TxtToEpubConverter() as unknown as TxtConverterFlowPrivateAPI & {
-      iterateSegmentsFromFile(
-        file: File,
-        encoding: string,
-        linesBetweenSegments: number,
-      ): AsyncGenerator<string>;
-    };
+    const converter = new TxtToEpubConverter();
     const encoder = new TextEncoder();
     let cancelled = false;
 
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(encoder.encode('Segment A\n\n\n\n\n\n\n\nSegment B'));
+        controller.enqueue(encoder.encode('Segment A\n\n\n\n\n\n\n\nSegment B\n'));
       },
       cancel() {
         cancelled = true;
@@ -338,9 +315,9 @@ describe('TxtToEpubConverter', () => {
       stream: () => stream,
     } as unknown as File;
 
-    const iterator = converter.iterateSegmentsFromFile(file, 'utf-8', 8);
+    const iterator = converter['iterateSegmentsFromFile'](file, 'utf-8');
     const first = await iterator.next();
-    expect(first.value).toBe('Segment A');
+    expect(first.value).toMatchObject({ text: 'Segment A', strength: 8 });
     await iterator.return(undefined);
     expect(cancelled).toBe(true);
   });

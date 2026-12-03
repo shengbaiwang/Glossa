@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdir, remove } from '@tauri-apps/plugin-fs';
+import { invoke } from '@tauri-apps/api/core';
+import { migrate } from '@/services/database/migrate';
+import { getMigrations } from '@/services/database/migrations';
+import { StatisticsDb } from '@/services/statistics/statisticsDb';
 import { NativeDatabaseService } from '@/services/database/nativeDatabaseService';
 
 // Nested under the webdriver capability's allowed fs scope
@@ -14,6 +18,35 @@ describe('NativeDatabaseService (native Tauri)', () => {
 
   afterAll(async () => {
     await remove(SANDBOX_DIR, { recursive: true });
+  });
+
+  it('checkpoints a written statistics file through the native row-returning API', async () => {
+    expect(await invoke('get_app_identifier')).toBe('com.bilingify.readest.webdriver-test');
+    const file = `sqlite:${SANDBOX_DIR}/checkpoint.db`;
+    const db = await NativeDatabaseService.open(file);
+    const stats = StatisticsDb.from(db);
+    const interval = {
+      id: crypto.randomUUID(),
+      bookHash: 'test-clock',
+      sessionId: crypto.randomUUID(),
+      startMs: Date.now(),
+      durationMs: 3000,
+    };
+    try {
+      await migrate(db, getMigrations('statistics'));
+      await stats.appendReadingIntervals([interval]);
+      await expect(stats.checkpoint()).resolves.toBeUndefined();
+    } finally {
+      await db.close();
+    }
+    const reopened = await NativeDatabaseService.open(file);
+    try {
+      expect(
+        await StatisticsDb.from(reopened).getBookReadingTime(interval.bookHash, interval.sessionId),
+      ).toEqual({ bookMs: 3000, sessionMs: 3000 });
+    } finally {
+      await reopened.close();
+    }
   });
 
   // The plugin's arg-less close() drains every open connection app-wide, so a

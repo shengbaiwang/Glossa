@@ -35,3 +35,32 @@ it('renders visible pages first, aborts stale work, and reuses a thumbnail on re
   second.close();
   clearPDFThumbnails(book);
 });
+
+it('stops legacy identity verification when the last interested page leaves', async () => {
+  const identity = await import('@/services/bookIdentity');
+  const fingerprint = vi.spyOn(identity, 'fingerprintFile').mockImplementation(
+    (_file, signal) =>
+      new Promise((_resolve, reject) => {
+        signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+      }),
+  );
+  try {
+    const { nativePDFThumbnail } = await import('@/services/pdfThumbnails');
+    const thumbnail = nativePDFThumbnail('/test.pdf', new File(['source'], 'test.pdf'));
+    const first = new AbortController();
+    const second = new AbortController();
+    const done = Promise.allSettled([
+      thumbnail(0, 180, first.signal),
+      thumbnail(1, 180, second.signal),
+    ]);
+    await vi.waitFor(() => expect(fingerprint).toHaveBeenCalledTimes(1));
+    const shared = fingerprint.mock.calls[0]![1]!;
+    first.abort();
+    expect(shared.aborted).toBe(false);
+    second.abort();
+    expect(shared.aborted).toBe(true);
+    expect((await done).map((result) => result.status)).toEqual(['rejected', 'rejected']);
+  } finally {
+    fingerprint.mockRestore();
+  }
+});

@@ -16,5 +16,6 @@ export type TransformContext = {
 
 export type Transformer = {
   name: string;
-  transform: (ctx: TransformContext, options?: unknown) => Promise<string>;
+  transform: (ctx: TransformContext, options?: unknown) => string | Promise<string>;
+  enabled?: (ctx: TransformContext) => boolean;
 };

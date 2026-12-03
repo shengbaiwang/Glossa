@@ -17,14 +17,22 @@ const convertTxtToEpubOnMainThread = async (options: ConvertTxtToEpubOptions) =>
   return converter.convert(options);
 };
 
-const convertTxtToEpubInWorker = async (options: ConvertTxtToEpubOptions) => {
+const runTxtWorker = async (
+  type: TxtConverterWorkerRequest['type'],
+  options: ConvertTxtToEpubOptions,
+) => {
   if (typeof Worker === 'undefined') {
     throw new Error('Worker is not supported in current environment');
   }
 
   const { file, author, language, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
 
-  return await new Promise<Awaited<ReturnType<TxtToEpubConverter['convert']>>>(
+  // Structured clone would copy the empty underlying Blob of a NativeFile/RemoteFile.
+  const input =
+    Object.getPrototypeOf(file) === File.prototype
+      ? file
+      : new File([await new Response(file.stream()).blob()], file.name, { type: file.type });
+  return await new Promise<Exclude<TxtConverterWorkerResponse, { type: 'error' }>>(
     (resolve, reject) => {
       const worker = new Worker(new URL('../workers/txt-converter.worker.ts', import.meta.url), {
         type: 'module',
@@ -51,20 +59,8 @@ const convertTxtToEpubInWorker = async (options: ConvertTxtToEpubOptions) => {
           return;
         }
 
-        const {
-          epubBuffer,
-          name,
-          bookTitle,
-          chapterCount,
-          language: detectedLanguage,
-        } = event.data.payload;
         cleanup();
-        resolve({
-          file: new File([epubBuffer], name, { type: 'application/epub+zip' }),
-          bookTitle,
-          chapterCount,
-          language: detectedLanguage,
-        });
+        resolve(event.data);
       };
 
       worker.onerror = () => {
@@ -80,14 +76,20 @@ const convertTxtToEpubInWorker = async (options: ConvertTxtToEpubOptions) => {
       };
 
       const request: TxtConverterWorkerRequest = {
-        type: 'convert',
+        type,
         payload: {
-          file,
+          file: input,
           author,
           language,
         },
       };
-      worker.postMessage(request);
+      try {
+        worker.postMessage(request);
+      } catch (error) {
+        clearTimeout(timer);
+        cleanup();
+        reject(error);
+      }
     },
   );
 };
@@ -102,9 +104,37 @@ export const convertTxtToEpubWithFallback = async (options: ConvertTxtToEpubOpti
   }
 
   try {
-    return await convertTxtToEpubInWorker(options);
+    const response = await runTxtWorker('convert', options);
+    if (response.type !== 'success') throw new Error('Unexpected TXT worker response');
+    const { epubBuffer, name, bookTitle, chapterCount, language } = response.payload;
+    return {
+      file: new File([epubBuffer], name, { type: 'application/epub+zip' }),
+      bookTitle,
+      chapterCount,
+      language,
+    };
   } catch (error) {
     console.warn('TXT conversion worker failed, falling back to main thread:', error);
     return await convertTxtToEpubOnMainThread(options);
   }
 };
+
+export async function txtReadingLoader(file: File) {
+  let entries: Map<string, Blob> | undefined;
+  if (typeof Worker !== 'undefined') {
+    try {
+      const result = await runTxtWorker('reading', { file });
+      if (result.type === 'reading') entries = result.entries;
+    } catch (error) {
+      console.warn('TXT reading worker failed, reading locally:', error);
+    }
+  }
+  const files = entries ?? (await new TxtToEpubConverter().readingEntries(file));
+  return {
+    sha1: undefined,
+    entries: Array.from(files.keys(), (filename) => ({ filename })),
+    loadText: (name: string) => files.get(name)?.text() ?? null,
+    loadBlob: (name: string) => files.get(name) ?? null,
+    getSize: (name: string) => files.get(name)?.size ?? 0,
+  };
+}

@@ -1,10 +1,10 @@
+import { sectionReadingSize } from 'foliate-js/progress.js';
 import { SectionFragment, SectionItem, TOCItem } from '@/libs/document';
 import { SIZE_PER_LOC } from '@/services/constants';
 
 export type SplitTOCHref = (href: string) => Array<string | number>;
 
-const calculateCumulativeSizes = (sections: SectionItem[]): number[] => {
-  const sizes = sections.map((s) => (s.linear !== 'no' && s.size > 0 ? s.size : 0));
+const calculateCumulativeSizes = (sizes: number[]): number[] => {
   let cumulative = 0;
   return sizes.reduce((acc: number[], size) => {
     acc.push(cumulative);
@@ -15,30 +15,30 @@ const calculateCumulativeSizes = (sections: SectionItem[]): number[] => {
 
 const processFragmentLocations = (
   fragments: SectionFragment[],
-  parentByteOffset: number,
+  parentOffset: number,
   parentLocation: { current: number; next: number; total: number },
   totalLocations: number,
 ) => {
-  let currentByteOffset = parentByteOffset;
+  let currentOffset = parentOffset;
 
   fragments.forEach((fragment, index) => {
     const nextFragment = index < fragments.length - 1 ? fragments[index + 1] : null;
 
-    currentByteOffset += fragment.size || 0;
-    const nextByteOffset = nextFragment
-      ? currentByteOffset + (nextFragment.size || 0)
+    currentOffset += fragment.size || 0;
+    const nextOffset = nextFragment
+      ? currentOffset + (nextFragment.size || 0)
       : parentLocation.next * SIZE_PER_LOC;
 
     fragment.location = {
-      current: Math.floor(currentByteOffset / SIZE_PER_LOC),
-      next: Math.floor(nextByteOffset / SIZE_PER_LOC),
+      current: Math.floor(currentOffset / SIZE_PER_LOC),
+      next: Math.floor(nextOffset / SIZE_PER_LOC),
       total: totalLocations,
     };
 
     if (fragment.fragments?.length) {
       processFragmentLocations(
         fragment.fragments,
-        currentByteOffset,
+        currentOffset,
         fragment.location,
         totalLocations,
       );
@@ -77,9 +77,12 @@ interface LocatedEntry {
   location?: SectionFragment['location'];
 }
 
-type SectionsMap = Record<string, LocatedEntry>;
+type SectionsMap = {
+  byId: Record<string, LocatedEntry>;
+  byFragmentHref: Record<string, LocatedEntry>;
+};
 
-const addFragmentsToMap = (fragments: SectionFragment[], map: SectionsMap) => {
+const addFragmentsToMap = (fragments: SectionFragment[], map: Record<string, LocatedEntry>) => {
   for (const fragment of fragments) {
     if (fragment.href) map[fragment.href] = fragment;
     if (fragment.fragments?.length) addFragmentsToMap(fragment.fragments, map);
@@ -87,10 +90,10 @@ const addFragmentsToMap = (fragments: SectionFragment[], map: SectionsMap) => {
 };
 
 const createSectionsMap = (sections: SectionItem[]): SectionsMap => {
-  const map: SectionsMap = {};
+  const map: SectionsMap = { byId: Object.create(null), byFragmentHref: Object.create(null) };
   for (const section of sections) {
-    map[section.id] = section;
-    if (section.fragments?.length) addFragmentsToMap(section.fragments, map);
+    map.byId[section.id] = section;
+    if (section.fragments?.length) addFragmentsToMap(section.fragments, map.byFragmentHref);
   }
   return map;
 };
@@ -105,14 +108,16 @@ const updateTocLocation = (
   items.forEach((item) => {
     item.id ??= index++;
     if (item.href) {
-      const id = splitTOCHref(item.href)[0]!;
-      const exactMatch = sectionsMap[item.href];
-      const baseMatch = sectionsMap[id];
+      const [id, fragment] = splitTOCHref(item.href);
+      // Archive entry IDs are literal. A serialized navigation href can be the
+      // literal ID of a different entry (e.g. ch%23a.xhtml and ch#a.xhtml).
+      const exactMatch = sectionsMap.byFragmentHref[item.href];
+      const baseMatch = id === undefined ? undefined : sectionsMap.byId[id];
       const section = (exactMatch?.cfi ? exactMatch : null) || baseMatch || exactMatch;
       if (section) {
         item.cfi = section.cfi;
         if (
-          id === item.href ||
+          !fragment ||
           items.length <= sections.length ||
           item.href === section.href ||
           item.href === section.id
@@ -136,12 +141,12 @@ export const bakeLocationsAndCfis = (
   sections: SectionItem[],
   splitTOCHref: SplitTOCHref,
 ) => {
-  if (!items.length || !sections.length) return;
+  if (!sections.length) return;
 
-  const sizes = sections.map((s) => (s.linear !== 'no' && s.size > 0 ? s.size : 0));
-  const cumulativeSizes = calculateCumulativeSizes(sections);
+  const sizes = sections.map(sectionReadingSize);
+  const cumulativeSizes = calculateCumulativeSizes(sizes);
   const totalSize = cumulativeSizes[cumulativeSizes.length - 1]! + sizes[sizes.length - 1]!;
-  const totalLocations = Math.floor(totalSize / SIZE_PER_LOC);
+  const totalLocations = Math.ceil(totalSize / SIZE_PER_LOC);
 
   updateSectionLocations(sections, cumulativeSizes, sizes, totalLocations);
   const sectionsMap = createSectionsMap(sections);

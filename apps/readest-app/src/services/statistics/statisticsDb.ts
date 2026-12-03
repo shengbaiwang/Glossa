@@ -1,6 +1,11 @@
 import type { AppService } from '@/types/system';
 import type { DatabaseService, DatabaseRow } from '@/types/database';
-import type { PageStatEvent, ReadingInterval, StatBook } from '@/types/statistics';
+import type {
+  ActiveReadingSpan,
+  PageStatEvent,
+  ReadingInterval,
+  StatBook,
+} from '@/types/statistics';
 
 interface BookRow extends DatabaseRow {
   id: number;
@@ -11,6 +16,11 @@ interface BookRow extends DatabaseRow {
   total_read_pages: number;
   last_open: number;
   pages: number;
+}
+
+function uncommittedDuration(span: ActiveReadingSpan, lastEnd: number | null | undefined) {
+  const start = Math.max(span.startMs, lastEnd ?? span.startMs);
+  return Math.max(0, span.startMs + span.durationMs - start);
 }
 
 type CursorKey = 'push' | 'pull' | 'bookorbit-push';
@@ -76,7 +86,7 @@ export class StatisticsDb {
    * WAL back to 0 B. We call this when the tab is hidden so the WAL stays bounded.
    */
   async checkpoint(): Promise<void> {
-    await this.db.execute('PRAGMA wal_checkpoint(TRUNCATE)');
+    await this.db.select('PRAGMA wal_checkpoint(TRUNCATE)');
   }
 
   /** Checkpoint, close the underlying connection, and reset the singleton. */
@@ -141,33 +151,60 @@ export class StatisticsDb {
     );
     if (!result.rowsAffected) throw new Error('Conflicting reading interval');
   }
-  async getBookReadingTime(bookHash: string, sessionId: string) {
-    const [row] = await this.db.select<{ bookMs: number; sessionMs: number }>(
+  async getBookReadingTime(
+    bookHash: string,
+    sessionId: string,
+    activeSpan?: ActiveReadingSpan | null,
+  ) {
+    const span = activeSpan?.bookHash === bookHash ? activeSpan : null;
+    const [row] = await this.db.select<{
+      bookMs: number;
+      sessionMs: number;
+      lastEnd: number | null;
+    }>(
       `SELECT COALESCE(SUM(duration_ms), 0) AS bookMs,
-        COALESCE(SUM(CASE WHEN session_id = ? THEN duration_ms ELSE 0 END), 0) AS sessionMs
+        COALESCE(SUM(CASE WHEN session_id = ? THEN duration_ms ELSE 0 END), 0) AS sessionMs,
+        MAX(CASE WHEN session_id = ? THEN end_ms END) AS lastEnd
         FROM glossa_reading_intervals WHERE book_hash = ?`,
-      [sessionId, bookHash],
+      [sessionId, span?.sessionId ?? null, bookHash],
     );
-    return row!;
+    const delta = span ? uncommittedDuration(span, row!.lastEnd) : 0;
+    return {
+      bookMs: row!.bookMs + delta,
+      sessionMs: row!.sessionMs + (span?.sessionId === sessionId ? delta : 0),
+    };
   }
 
-  async getReadingTimeSummary(now = new Date()) {
+  async getReadingTimeSummary(now = new Date(), span?: ActiveReadingSpan | null) {
     const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     const nextDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
-    const [today] = await this.db.select<{ durationMs: number }>(
-      `SELECT COALESCE(SUM(min(end_ms, ?) - max(start_ms, ?)), 0) AS durationMs
-        FROM glossa_reading_intervals WHERE start_ms < ? AND end_ms > ?`,
-      [nextDay, dayStart, nextDay, dayStart],
+    // Read the totals and overlap boundary from the same database snapshot.
+    const rows = await this.db.select<{
+      bookHash: string;
+      durationMs: number;
+      todayMs: number;
+      lastEnd: number | null;
+    }>(
+      `SELECT book_hash AS bookHash, SUM(duration_ms) AS durationMs,
+        SUM(max(0, min(end_ms, ?) - max(start_ms, ?))) AS todayMs,
+        MAX(CASE WHEN session_id = ? THEN end_ms END) AS lastEnd
+        FROM glossa_reading_intervals GROUP BY book_hash ORDER BY durationMs DESC, bookHash`,
+      [nextDay, dayStart, span?.sessionId ?? null],
     );
-    const books = await this.db.select<{ bookHash: string; durationMs: number }>(
-      `SELECT book_hash AS bookHash, SUM(duration_ms) AS durationMs FROM glossa_reading_intervals
-        GROUP BY book_hash ORDER BY durationMs DESC, bookHash`,
-    );
-    return {
-      todayMs: today!.durationMs,
-      totalMs: books.reduce((sum, book) => sum + book.durationMs, 0),
-      books,
-    };
+    let todayMs = rows.reduce((sum, row) => sum + row.todayMs, 0);
+    const books = rows.map(({ bookHash, durationMs }) => ({ bookHash, durationMs }));
+    if (span) {
+      const index = rows.findIndex(({ bookHash }) => bookHash === span.bookHash);
+      const delta = uncommittedDuration(span, rows[index]?.lastEnd);
+      if (delta > 0) {
+        const end = span.startMs + span.durationMs;
+        todayMs += Math.max(0, Math.min(end, nextDay) - Math.max(end - delta, dayStart));
+        if (index < 0) books.push({ bookHash: span.bookHash, durationMs: delta });
+        else books[index]!.durationMs += delta;
+        books.sort((a, b) => b.durationMs - a.durationMs || a.bookHash.localeCompare(b.bookHash));
+      }
+    }
+    return { todayMs, totalMs: books.reduce((sum, book) => sum + book.durationMs, 0), books };
   }
 
   async upsertBook(book: StatBook): Promise<number> {

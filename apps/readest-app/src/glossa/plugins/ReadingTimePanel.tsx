@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { useEffect, useRef, useState } from 'react';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useLibraryStore } from '@/store/libraryStore';
@@ -7,10 +8,10 @@ import { StatisticsDb } from '@/services/statistics/statisticsDb';
 import { getReadingSession } from './readingActivity';
 import { getReadingTimeClient } from './readingTime';
 
-function ReadingDuration({ durationMs }: { durationMs: number }) {
+function ReadingDuration({ durationMs, active }: { durationMs: number; active: boolean }) {
   const _ = useTranslation();
   const minutes = Math.floor(durationMs / 60_000);
-  if (minutes === 0 && durationMs > 0) return <>{_('Less than 1 min')}</>;
+  if (minutes === 0 && (durationMs > 0 || active)) return <>{_('Less than 1 min')}</>;
   if (minutes < 60) return <>{_('{{minutes}} min', { minutes })}</>;
   return (
     <>
@@ -23,22 +24,31 @@ export default function ReadingTimePanel({ bookKey }: { bookKey?: string }) {
   const _ = useTranslation();
   const { appService } = useEnv();
   const library = useLibraryStore((s) => s.library);
-  const book = bookKey ? useBookDataStore.getState().getBookData(bookKey)?.book : undefined;
-  const bookHash = book?.hash;
+  const bookHash = useBookDataStore((state) =>
+    bookKey ? state.getBookData(bookKey)?.book?.hash : undefined,
+  );
   const [summary, setSummary] =
     useState<Awaited<ReturnType<StatisticsDb['getReadingTimeSummary']>>>();
   const [detail, setDetail] = useState({ bookMs: 0, sessionMs: 0, active: false });
   const [extraTitles, setExtraTitles] = useState<Record<string, string>>({});
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(false);
-  const [retry, setRetry] = useState(0);
+  const [retrying, setRetrying] = useState(false);
+  const retryRead = useRef<() => void>(undefined);
 
   useEffect(() => {
-    if (!appService?.isMacOSApp) return;
+    setLoaded(false);
+    setError(false);
+    setRetrying(false);
+    if (!appService?.isMacOSApp || (bookKey && !bookHash)) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     const client = getReadingTimeClient(appService);
+    let reading = false;
     const read = async () => {
+      if (reading) return;
+      reading = true;
+      clearTimeout(timer);
       try {
         // Flush completed slices before reading the durable totals.
         await client.refresh();
@@ -46,11 +56,11 @@ export default function ReadingTimePanel({ bookKey }: { bookKey?: string }) {
         const db = await StatisticsDb.open(appService);
         if (bookKey && bookHash) {
           const sessionId = getReadingSession(bookKey)?.sessionId ?? '';
-          const totals = await db.getBookReadingTime(bookHash, sessionId);
+          const totals = await db.getBookReadingTime(bookHash, sessionId, status.activeSpan);
           const active = !!sessionId && status.activeSessionId === sessionId;
           if (alive) setDetail({ ...totals, active });
         } else {
-          const next = await db.getReadingTimeSummary();
+          const next = await db.getReadingTimeSummary(new Date(), status.activeSpan);
           if (alive) setSummary(next);
         }
         if (alive) {
@@ -60,15 +70,24 @@ export default function ReadingTimePanel({ bookKey }: { bookKey?: string }) {
       } catch {
         if (alive) setError(true);
       } finally {
-        if (alive) timer = setTimeout(() => void read(), bookKey ? 1500 : 5000);
+        reading = false;
+        if (alive) {
+          setRetrying(false);
+          timer = setTimeout(() => void read(), bookKey ? 1500 : 5000);
+        }
       }
+    };
+    retryRead.current = () => {
+      setRetrying(true);
+      void read();
     };
     void read();
     return () => {
+      retryRead.current = undefined;
       alive = false;
       clearTimeout(timer);
     };
-  }, [appService, bookKey, bookHash, retry]);
+  }, [appService, bookKey, bookHash]);
 
   useEffect(() => {
     if (!appService || !summary?.books.length) return;
@@ -98,11 +117,11 @@ export default function ReadingTimePanel({ bookKey }: { bookKey?: string }) {
   }, [appService, summary, extraTitles, library, _]);
 
   if (!appService?.isMacOSApp) return null;
-  const row = (label: string, durationMs: number) => (
+  const row = (label: string, durationMs: number, active = false) => (
     <div className='flex items-baseline justify-between gap-5 py-1'>
       <dt className='min-w-0 break-words'>{label}</dt>
       <dd className='shrink-0 tabular-nums'>
-        <ReadingDuration durationMs={durationMs} />
+        <ReadingDuration durationMs={durationMs} active={active} />
       </dd>
     </div>
   );
@@ -115,8 +134,8 @@ export default function ReadingTimePanel({ bookKey }: { bookKey?: string }) {
               {_(detail.active ? 'Timing' : 'Timing paused')}
             </p>
             <dl>
-              {row(_('This session'), detail.sessionMs)}
-              {row(_('This book'), detail.bookMs)}
+              {row(_('This session'), detail.sessionMs, detail.active)}
+              {row(_('This book'), detail.bookMs, detail.active)}
             </dl>
           </>
         ) : (
@@ -154,13 +173,17 @@ export default function ReadingTimePanel({ bookKey }: { bookKey?: string }) {
           <p role='alert' className='glossa-supporting-text'>
             {_('Could not save or load reading time.')}
           </p>
-          <button
+          <Button
             type='button'
-            className='glossa-button'
-            onClick={() => setRetry((value) => value + 1)}
+            variant='outline'
+            size='sm'
+            className='eink-bordered'
+            disabled={retrying}
+            aria-busy={retrying}
+            onClick={() => retryRead.current?.()}
           >
             {_('Retry')}
-          </button>
+          </Button>
         </div>
       )}
     </div>

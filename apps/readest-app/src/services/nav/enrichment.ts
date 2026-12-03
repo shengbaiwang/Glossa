@@ -56,16 +56,16 @@ const childrenByLocalName = (parent: Element, name: string): Element[] =>
 
 const normalizeWhitespace = (s: string): string => s.replace(/\s+/g, ' ').trim();
 
-const parseNavList = (list: Element, sectionId: string): ExtractedNavItem[] => {
+const parseNavList = (list: Element, resolve: (href: string) => string): ExtractedNavItem[] => {
   const items: ExtractedNavItem[] = [];
   for (const li of childrenByLocalName(list, 'li')) {
     const anchor = firstChildByLocalName(li, ['a', 'span']);
     const sublist = firstChildByLocalName(li, ['ol', 'ul']);
     const rawHref = anchor?.getAttribute('href') ?? '';
-    const href = resolveNavHref(rawHref, sectionId);
+    const href = rawHref ? resolve(rawHref) : '';
     const label =
       normalizeWhitespace(anchor?.textContent ?? '') || (anchor?.getAttribute('title') ?? '');
-    const subitems = sublist ? parseNavList(sublist, sectionId) : undefined;
+    const subitems = sublist ? parseNavList(sublist, resolve) : undefined;
     if (!href && !subitems?.length) continue;
     items.push({
       label,
@@ -76,11 +76,11 @@ const parseNavList = (list: Element, sectionId: string): ExtractedNavItem[] => {
   return items;
 };
 
-const extractTocFromNav = (nav: Element, sectionId: string): ExtractedNavItem[] => {
+const extractTocFromNav = (nav: Element, resolve: (href: string) => string): ExtractedNavItem[] => {
   const types = (nav.getAttributeNS(EPUB_NS, 'type') ?? '').split(/\s+/).filter(Boolean);
   if (types.includes('page-list') || types.includes('landmarks')) return [];
   const list = firstChildByLocalName(nav, ['ol', 'ul']);
-  return list ? parseNavList(list, sectionId) : [];
+  return list ? parseNavList(list, resolve) : [];
 };
 
 const toTocItems = (items: ExtractedNavItem[]): TOCItem[] =>
@@ -148,7 +148,7 @@ export const enrichTocFromNavElements = async (
     if ('result' in o && o.result) survivors.push(o.result);
   }
 
-  type NavMatch = { sectionId: string; navs: Element[] };
+  type NavMatch = { section: (typeof sections)[number]; navs: Element[] };
   const phase2Outcomes = await runWithConcurrency(
     survivors,
     options.background ? 4 : NAV_ENRICH_CONCURRENCY,
@@ -162,7 +162,7 @@ export const enrichTocFromNavElements = async (
       }
       const navs = Array.from(doc.getElementsByTagName('nav'));
       if (navs.length === 0) return null;
-      return { sectionId: section.id, navs };
+      return { section, navs };
     },
   );
   assertNavActive(options.signal);
@@ -171,12 +171,17 @@ export const enrichTocFromNavElements = async (
   const seenHref = new Set<string>();
   for (const o of phase2Outcomes) {
     if (!('result' in o) || !o.result) continue;
-    const { sectionId, navs } = o.result;
+    const { section, navs } = o.result;
+    const resolve = (href: string) => {
+      if (!section.resolveHref) return resolveNavHref(href, section.id);
+      if (/^[a-z][a-z0-9+.-]*:|^\/\//i.test(href)) return '';
+      return section.resolveHref(href);
+    };
     for (const navEl of navs) {
-      const extracted = extractTocFromNav(navEl, sectionId);
+      const extracted = extractTocFromNav(navEl, resolve);
       for (const item of extracted) {
-        const sectionPart = hrefSection(item.href);
-        if (!sectionPart || !sectionIdSet.has(sectionPart)) continue;
+        const [sectionPart] = bookDoc.splitTOCHref(item.href);
+        if (typeof sectionPart !== 'string' || !sectionIdSet.has(sectionPart)) continue;
         if (existingHrefs.has(sectionPart)) continue;
         if (seenHref.has(item.href)) continue;
         seenHref.add(item.href);

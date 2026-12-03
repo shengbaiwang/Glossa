@@ -209,10 +209,16 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
       >
         <div
           aria-label={_('Reading time')}
-          className='glossa-group-card dropdown-content no-triangle z-20 mt-2 shadow-2xl'
+          className='glossa-menu-surface eink-bordered dropdown-content no-triangle z-20 mt-2 shadow-2xl'
           role='region'
         >
-          <React.Suspense fallback={<p role='status'>{_('Loading...')}</p>}>
+          <React.Suspense
+            fallback={
+              <p className='px-3 py-2 text-sm' role='status'>
+                {_('Loading...')}
+              </p>
+            }
+          >
             <ReadingTimePanel bookKey={bookKey} />
           </React.Suspense>
         </div>
@@ -283,8 +289,14 @@ const HeaderBar: React.FC<HeaderBarProps> = ({
         />
       )}
       {layout.hidden.includes('readingTime') && showReadingTime && (
-        <MenuItem label={_('Reading time')} Icon={<Clock size={16} />}>
-          <React.Suspense fallback={<p role='status'>{_('Loading...')}</p>}>
+        <MenuItem mountOnExpand label={_('Reading time')} Icon={<Clock size={16} />}>
+          <React.Suspense
+            fallback={
+              <p className='px-3 py-2 text-sm' role='status'>
+                {_('Loading...')}
+              </p>
+            }
+          >
             <ReadingTimePanel bookKey={bookKey} />
           </React.Suspense>
         </MenuItem>

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pdf-thumbnail"
+description = "Enables the pdf_thumbnail command without any pre-configured scope."
+commands.allow = ["pdf_thumbnail"]
+
+[[permission]]
+identifier = "deny-pdf-thumbnail"
+description = "Denies the pdf_thumbnail command without any pre-configured scope."
+commands.deny = ["pdf_thumbnail"]

@@ -16,8 +16,9 @@ const collapseWhitespace = (content: string) =>
 
 export const whitespaceTransformer: Transformer = {
   name: 'whitespace',
+  enabled: (ctx) => !!ctx.viewSettings.overrideLayout,
 
-  transform: async (ctx) => {
+  transform: (ctx) => {
     const viewSettings = ctx.viewSettings;
     if (!viewSettings.overrideLayout) return ctx.content;
 

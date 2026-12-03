@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { VirtuosoGrid, type VirtuosoGridHandle } from 'react-virtuoso';
 import { LayoutGrid, Ellipsis, Square, CheckSquare2 } from '@/components/GlossaIcons';
 import {
@@ -20,12 +20,12 @@ export default function PDFPages({ bookDoc, bookKey }: { bookDoc: BookDoc; bookK
   const _ = useTranslation();
   const { appService } = useEnv();
   const gridRef = useRef<VirtuosoGridHandle>(null);
-  const urls = useRef(new Map<number, string>());
+  const urls = useMemo(() => new Map<number, string>(), [bookDoc]);
   const [visible, setVisible] = useState({ startIndex: 0, endIndex: 0 });
   const [menuOpen, setMenuOpen] = useState(false);
   const [multiSelect, setMultiSelect] = useState(false);
   const [overview, setOverview] = useState(false);
-  const [images, setImages] = useState<Record<number, string>>({});
+  const [, refreshImages] = useState(0);
   const [error, setError] = useState('');
   const [thumbnailError, setThumbnailError] = useState(false);
   const thumbnailQueue = useRef<ReturnType<typeof createPDFThumbnailQueue> | null>(null);
@@ -46,11 +46,8 @@ export default function PDFPages({ bookDoc, bookKey }: { bookDoc: BookDoc; bookK
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
-    const cache = urls.current;
     return () => {
       active.current = false;
-      cache.forEach(URL.revokeObjectURL);
-      cache.clear();
     };
   }, []);
   const currentPage = () => Math.max(0, view?.renderer?.index ?? view?.renderer?.primaryIndex ?? 0);
@@ -83,35 +80,38 @@ export default function PDFPages({ bookDoc, bookKey }: { bookDoc: BookDoc; bookK
     }
   }, [focused, visible, overview]);
   useEffect(() => {
-    const cache = urls.current;
+    let frame: number | undefined;
     const queue = createPDFThumbnailQueue(
       bookDoc,
       (index, blob) => {
-        if (cache.has(index)) return;
-        cache.set(index, URL.createObjectURL(blob));
-        setImages(Object.fromEntries(cache));
+        if (urls.has(index)) return;
+        urls.set(index, URL.createObjectURL(blob));
+        frame ??= requestAnimationFrame(() => {
+          frame = undefined;
+          refreshImages((version) => version + 1);
+        });
       },
       setThumbnailError,
     );
     thumbnailQueue.current = queue;
     return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
       queue.close();
       thumbnailQueue.current = null;
-      cache.forEach(URL.revokeObjectURL);
-      cache.clear();
+      urls.forEach(URL.revokeObjectURL);
+      urls.clear();
     };
-  }, [bookDoc]);
+  }, [bookDoc, urls]);
   useEffect(() => {
-    const cache = urls.current;
-    for (const [index, url] of cache) {
-      if (index < visible.startIndex || index > visible.endIndex) {
+    const margin = Math.min(16, visible.endIndex - visible.startIndex + 1);
+    for (const [index, url] of urls) {
+      if (index < visible.startIndex - margin || index > visible.endIndex + margin) {
         URL.revokeObjectURL(url);
-        cache.delete(index);
+        urls.delete(index);
       }
     }
-    setImages(Object.fromEntries(cache));
     thumbnailQueue.current?.update(visible.startIndex, visible.endIndex, count);
-  }, [bookDoc, count, visible.startIndex, visible.endIndex]);
+  }, [bookDoc, urls, count, visible.startIndex, visible.endIndex]);
   useEffect(() => {
     if (!selecting || !view?.renderer) return;
     return selectPDFRegion(
@@ -373,8 +373,8 @@ export default function PDFPages({ bookDoc, bookKey }: { bookDoc: BookDoc; bookK
             }}
           >
             <div className='glossa-pdf-thumbnail'>
-              {images[index] ? (
-                <img src={images[index]} alt='' draggable={false} />
+              {urls.get(index) ? (
+                <img src={urls.get(index)} alt='' draggable={false} />
               ) : (
                 <span aria-hidden='true'>…</span>
               )}

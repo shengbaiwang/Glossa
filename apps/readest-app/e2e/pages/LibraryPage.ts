@@ -18,7 +18,7 @@ export class LibraryPage extends BasePage {
   constructor(page: Page) {
     super(page);
     this.container = page.locator('[aria-label="Your Library"]');
-    this.header = page.locator('[aria-label="Library Header"]');
+    this.header = page.locator('.glossa-library-header');
     this.bookshelf = page.locator('[aria-label="Bookshelf"]');
     this.searchInput = page.locator('.search-input');
     this.clearSearchButton = page.locator('[aria-label="Clear Search"]');
@@ -27,7 +27,7 @@ export class LibraryPage extends BasePage {
       name: 'Import Books',
     });
     this.importMenu = page.locator('.menu-container');
-    this.localFileImportItem = this.importMenu.getByRole('menuitem', { name: 'From Local File' });
+    this.localFileImportItem = this.importMenu.getByRole('menuitem', { name: 'Import files' });
   }
 
   async goto(): Promise<void> {
@@ -35,25 +35,19 @@ export class LibraryPage extends BasePage {
     await this.container.waitFor({ state: 'visible' });
   }
 
-  /**
-   * All book cards currently shown in the bookshelf. Book cards are
-   * `div[role="button"]`; the trailing "+" import tile is a `<button>`, so it
-   * is naturally excluded.
-   */
   bookCards(): Locator {
-    return this.bookshelf.locator('div[role="button"]');
+    return this.bookshelf.locator('[data-book-hash]');
   }
 
   /**
-   * Import a book file via the empty-state "Import Books" button, which opens
-   * the same import menu as the library header "+" button.
+   * Import through the header, which is available for both empty and populated shelves.
    *
    * The file `<input>` is created off-DOM (see `useFileSelector.selectFileWeb`),
    * so a `filechooser` event must be awaited rather than locating an
    * `<input type="file">`.
    */
   async importBook(filePath: string): Promise<void> {
-    await this.emptyStateImportButton.click();
+    await this.header.getByRole('button', { name: 'Import Books' }).click();
     await this.localFileImportItem.waitFor({ state: 'visible' });
 
     const chooserPromise = this.page.waitForEvent('filechooser');
@@ -63,6 +57,6 @@ export class LibraryPage extends BasePage {
   }
 
   async openFirstBook(): Promise<void> {
-    await this.bookCards().first().click();
+    await this.bookCards().first().press('Enter');
   }
 }

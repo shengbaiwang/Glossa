@@ -6,7 +6,7 @@
 //     WebView: opening the zip + central-directory parse, partialMD5
 //     over the file, locating the cover entry, decoding/resizing the
 //     cover image, and (on the open hot path) prefetching nav/ncx
-//     bytes + the entry-size map. It also forwards the OPF bytes it
+//     bytes + compressed entry ranges. It also forwards the OPF bytes it
 //     already had to read for cover resolution.
 //   * foliate-js stays the single source of truth for OPF metadata
 //     extraction (title, author, identifier, language map, refines /
@@ -26,11 +26,12 @@
 //                            `opfBytes` and assembles a lightweight
 //                            BookDoc stub the importer consumes.
 //   * parse_epub_full      — open path. Returns OPF prefetch + nav/
-//                            ncx bytes + entry-size map for the
+//                            ncx bytes + entry ranges for the
 //                            DocumentLoader on the reader hot path.
 //
 // Avoids ferrying multi-MB blobs across the JS<->Rust IPC boundary
 // and is a no-op on the web platform.
+import { escapeXml } from './xml';
 import { removeBookSubjectMetadata } from '@/utils/bookMetadata';
 import { invoke } from '@tauri-apps/api/core';
 import { isTauriAppPlatform } from '@/services/environment';
@@ -178,19 +179,21 @@ export const tryNativeParseEpub = async (
 // ─── parse_epub_full (open hot-path prefetch) ────────────────────────
 
 interface RustParsedEpubFull {
-  partialMd5: string;
   opfPath: string;
   opfBytes: number[] | Uint8Array;
   navPath?: string | null;
   navBytes?: number[] | Uint8Array | null;
   ncxPath?: string | null;
   ncxBytes?: number[] | Uint8Array | null;
-  /**
-   * Map: zip entry name → uncompressed size in bytes. Sent over IPC as a
-   * plain object (`{ "OEBPS/x.html": 12345, ... }`) and rehydrated into a
-   * Map below for O(1) `getSize()` calls.
-   */
-  sizes: Record<string, number>;
+  entries: EpubEntry[];
+}
+
+interface EpubEntry {
+  filename: string;
+  size: number;
+  offset: number;
+  compressed: number;
+  deflated: boolean;
 }
 
 export interface NativeEpubPrefetch {
@@ -198,14 +201,10 @@ export interface NativeEpubPrefetch {
    * Map of zip-path → text content. Populated for the OPF, EPUB3 nav doc,
    * NCX (if present), and a synthetic META-INF/container.xml that points
    * foliate-js at our OPF path. Anything not in the map falls through to
-   * the regular zip.js loadText path.
+   * an on-demand read of its indexed byte range.
    */
   textCache: Map<string, string>;
-  /** Map of zip-path → uncompressed byte size, for foliate-js getSize(). */
-  sizes: Map<string, number>;
-  /** partialMD5 of the file, returned alongside the prefetch in case the
-   *  caller wants to reuse it (e.g. to set Book.hash without rehashing). */
-  partialMd5: string;
+  entries: EpubEntry[];
 }
 
 /**
@@ -217,12 +216,12 @@ const buildContainerXml = (opfPath: string): string =>
   `<?xml version="1.0" encoding="UTF-8"?>` +
   `<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">` +
   `<rootfiles>` +
-  `<rootfile full-path="${opfPath}" media-type="application/oebps-package+xml"/>` +
+  `<rootfile full-path="${escapeXml(opfPath)}" media-type="application/oebps-package+xml"/>` +
   `</rootfiles>` +
   `</container>`;
 
 /**
- * Try to prefetch OPF/nav/ncx + entry sizes for an EPUB via Rust on the
+ * Try to prefetch OPF/nav/ncx + entry ranges for an EPUB via Rust on the
  * reader open hot path. Returns null when the native path is unavailable
  * (web platform, missing file path, IPC error) so the caller can fall
  * back to the regular zip.js-only DocumentLoader.
@@ -235,7 +234,7 @@ export const tryNativePrefetchEpub = async (
     const rust = await invoke<RustParsedEpubFull>('parse_epub_full', {
       filePath,
     });
-    if (!rust || !rust.partialMd5 || !rust.opfPath || !rust.opfBytes) return null;
+    if (!rust || !Array.isArray(rust.entries) || !rust.opfPath || !rust.opfBytes) return null;
 
     const textCache = new Map<string, string>();
     textCache.set('META-INF/container.xml', buildContainerXml(rust.opfPath));
@@ -247,10 +246,78 @@ export const tryNativePrefetchEpub = async (
       textCache.set(rust.ncxPath, bytesArrayToString(rust.ncxBytes));
     }
 
-    const sizes = new Map<string, number>(Object.entries(rust.sizes ?? {}));
-    return { textCache, sizes, partialMd5: rust.partialMd5 };
+    return { textCache, entries: rust.entries };
   } catch (err) {
     console.warn('[tauriEpubBridge] native prefetch failed, falling back to JS:', err);
     return null;
   }
 };
+
+// Foliate still owns all OPF, spine and CFI semantics. Inflate only requested entries.
+export function nativeEpubLoader(file: File, { entries, textCache }: NativeEpubPrefetch) {
+  if (
+    entries.some(
+      (e) =>
+        [e.offset, e.compressed, e.size].some((n) => !Number.isSafeInteger(n) || n < 0) ||
+        !Number.isSafeInteger(e.offset + e.compressed) ||
+        e.offset + e.compressed > file.size ||
+        (!e.deflated && e.size !== e.compressed),
+    )
+  )
+    return null;
+  try {
+    if (entries.some((e) => e.deflated)) new DecompressionStream('deflate-raw');
+  } catch {
+    return null;
+  }
+  const exact = new Map(entries.map((e) => [e.filename, e]));
+  const folded = new Map<string, EpubEntry | null>();
+  for (const entry of entries) {
+    const key = entry.filename.toLowerCase();
+    folded.set(key, folded.has(key) ? null : entry);
+  }
+  const lookup = (name: string) => exact.get(name) ?? folded.get(name.toLowerCase());
+  const entryResponse = (name: string, type = '') => {
+    const entry = lookup(name);
+    if (!entry) return null;
+    const bytes = file.slice(entry.offset, entry.offset + entry.compressed);
+    // NativeFile.slice() can be a deferred Blob backed by a filesystem range.
+    const source = bytes.stream();
+    const body = entry.deflated
+      ? source.pipeThrough(new DecompressionStream('deflate-raw'))
+      : source;
+    let read = 0;
+    const checked = body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          read += chunk.byteLength;
+          if (read > entry.size) throw new Error('Invalid EPUB entry size');
+          controller.enqueue(chunk);
+        },
+        flush() {
+          if (read !== entry.size) throw new Error('Incomplete EPUB entry');
+        },
+      }),
+    );
+    return new Response(checked, { headers: { 'Content-Type': type } });
+  };
+  const loadBlob = async (name: string, type = '') => entryResponse(name, type)?.blob() ?? null;
+  const pending = new Map<string, Promise<string | null>>();
+  const loadText = (name: string) => {
+    const cached = textCache.get(name);
+    if (cached !== undefined) return Promise.resolve(cached);
+    if (!pending.has(name))
+      pending.set(
+        name,
+        (entryResponse(name)?.text() ?? Promise.resolve(null)).finally(() => pending.delete(name)),
+      );
+    return pending.get(name)!;
+  };
+  return {
+    entries,
+    sha1: undefined,
+    loadBlob,
+    loadText,
+    getSize: (name: string) => lookup(name)?.size ?? 0,
+  };
+}

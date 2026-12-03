@@ -49,6 +49,8 @@ fn main() {
             "parse_epub_full",
             "parse_mobi_metadata",
             "extract_mobi_cover_full",
+            "pdf_thumbnail",
+            "pdf_cancel_thumbnail",
             "pdf_open_cache",
             "pdf_release_source_session",
             "pdf_purge_book",

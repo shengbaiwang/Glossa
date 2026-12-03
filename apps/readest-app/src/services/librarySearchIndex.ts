@@ -121,7 +121,7 @@ export const writeSearchIndexSection = async (
 // past its 4 KB header. Fold the WAL after the build burst so the data lives
 // in search.db, which file-level copy or sync of the book directory sees.
 export const checkpointSearchIndex = async (db: DatabaseService): Promise<void> => {
-  await db.execute('PRAGMA wal_checkpoint(TRUNCATE)').then(
+  await db.select('PRAGMA wal_checkpoint(TRUNCATE)').then(
     () => {},
     () => {},
   );

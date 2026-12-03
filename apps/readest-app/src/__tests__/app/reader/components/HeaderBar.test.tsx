@@ -1,5 +1,7 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useReaderToolbarLayout } from '@/components/settings/ReaderToolbarSettings';
+import { DropdownProvider } from '@/context/DropdownContext';
 import HeaderBar from '@/app/reader/components/HeaderBar';
 
 const mocks = vi.hoisted(() => ({
@@ -92,7 +94,11 @@ vi.mock('@/app/reader/components/annotator/AnnotationTools', () => ({
 vi.mock('@/helpers/settings', () => ({ saveViewSettings: vi.fn() }));
 vi.mock('@/components/ModalPortal', () => ({ default: () => null }));
 vi.mock('@/components/WindowButtons', () => ({ default: () => null }));
-vi.mock('@/app/reader/components/ViewMenu', () => ({ default: () => null }));
+vi.mock('@/app/reader/components/ViewMenu', () => ({
+  default: ({ fallbackTools }: { fallbackTools: (close: () => void) => React.ReactNode }) =>
+    fallbackTools(() => {}),
+}));
+vi.mock('@/glossa/plugins/ReadingTimePanel', () => ({ default: () => <div>Mounted clock</div> }));
 vi.mock('@/app/reader/components/annotator/QuickActionMenu', () => ({ default: () => null }));
 
 const insets = { top: 0, right: 0, bottom: 0, left: 0 };
@@ -109,6 +115,7 @@ const renderBar = () =>
       onCloseBook={vi.fn()}
       onGoToLibrary={vi.fn()}
     />,
+    { wrapper: DropdownProvider },
   );
 
 beforeEach(() => {
@@ -214,5 +221,24 @@ it('loads the saved toolbar layout when the reader initializes again', async () 
     });
   } finally {
     localStorage.removeItem(key);
+  }
+});
+
+it('mounts the hidden clock only while its Book Actions disclosure is open', async () => {
+  const { layout } = useReaderToolbarLayout.getState();
+  mocks.isMacOSApp = true;
+  useReaderToolbarLayout.setState({ layout: { ...layout, hidden: ['readingTime'] } });
+  try {
+    renderBar();
+    fireEvent.click(screen.getByRole('button', { name: 'Book Actions' }));
+    const summary = await screen.findByRole('button', { name: 'Reading time' });
+    expect(screen.queryByText('Mounted clock')).toBeNull();
+    fireEvent.click(summary);
+    expect(await screen.findByText('Mounted clock')).toBeTruthy();
+    fireEvent.click(summary);
+    await waitFor(() => expect(screen.queryByText('Mounted clock')).toBeNull());
+  } finally {
+    cleanup();
+    useReaderToolbarLayout.setState({ layout });
   }
 });

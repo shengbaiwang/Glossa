@@ -24,6 +24,8 @@ export const applyReaderTheme = (
     applyThemeModeClass(doc, theme.isDarkMode);
     applyScrollModeClass(doc, settings.scrolled || false);
   }
+  renderer.toggleAttribute('hide-scrollbar', !!settings.hideScrollbar);
+  renderer.style.setProperty('--reader-progress-color', theme.fg);
   applyScrollbarStyle(document, settings.hideScrollbar || false);
   if (isPDF) {
     const colors = settings.applyThemeToPDF

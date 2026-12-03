@@ -2,6 +2,7 @@ import { afterEach, expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import 'foliate-js/view.js';
 import { Overlayer } from 'foliate-js/overlayer.js';
+import { setupOCRSelection } from 'foliate-js/pdf-selection.js';
 import { DocumentLoader, type BookDoc } from '@/libs/document';
 import type { FoliateView } from '@/types/view';
 import { parseOCRPage } from '@/services/pdfEnhancement';
@@ -321,18 +322,49 @@ it('supports reverse dragging and clears all page previews on Escape', async () 
   expect(b!.querySelector('[data-pdf-selection-preview]')).toBeNull();
 });
 
-it('clears native selection on pages that leave the range when dragging back', async () => {
-  const [a, b] = await open(true);
+it.each([
+  true,
+  false,
+])('returns a drag to native selection on its original page (OCR %s)', async (ocr) => {
+  const [a, b] = await open(ocr);
   await commands.dragPDFText(
     point(words(a!).at(-1)!, false),
-    point(words(a!).at(-2)!, false),
+    point(words(a!).at(ocr ? -2 : -3)!, false),
     0,
     point(words(b!)[0]!, true),
   );
-  expect(view!.getPDFSelection()?.map((f) => f.index)).toEqual([0]);
+  expect(view!.getPDFSelection()).toBeNull();
+  expect(a!.querySelector('[data-pdf-selection-preview]')).toBeNull();
+  expect(a!.documentElement.hasAttribute('data-pdf-coordinated-selection')).toBe(false);
   expect(a!.getSelection()?.isCollapsed).toBe(false);
   expect(b!.getSelection()?.isCollapsed).toBe(true);
   expect(b!.querySelector('[data-pdf-selection-preview]')).toBeNull();
+  const word = words(a!)[0]!;
+  await commands.dragPDFText(point(word, false), point(word, true));
+  expect(a!.getSelection()?.toString()).toBe(word.textContent);
+});
+
+it('releases a held gesture when the zoom commit replaces its OCR layer', async () => {
+  const [a, b] = await open(true);
+  const layer = a!.querySelector('[data-pdf-ocr-text]')!;
+  a!.addEventListener(
+    'pointerdown',
+    () => {
+      // Swap after the real pointerdown has bound both selection handlers.
+      queueMicrotask(() => {
+        layer.replaceWith(layer.cloneNode(true));
+        setupOCRSelection(a!.querySelector('.textLayer')!);
+      });
+    },
+    { once: true },
+  );
+  const from = point(words(a!).at(-1)!, false);
+  await commands.dragPDFText(from, point(words(b!)[0]!, true));
+  expect(layer.isConnected).toBe(false);
+  expect(view!.getPDFSelection()).toBeNull();
+  expect(a!.querySelector('[data-pdf-selection-preview]')).toBeNull();
+  await commands.dragPDFText(from, point(words(b!)[0]!, true));
+  expect(view!.getPDFSelection()?.map((f) => f.index)).toEqual([0, 1]);
 });
 
 it('keeps the complete selection while panning within the document', async () => {
@@ -517,11 +549,24 @@ it('keeps extending a held selection while the reader scrolls at the lower edge'
   view!.style.height = '500px';
   view!.renderer.setAttribute('scale-factor', '70');
   await view!.goTo(0);
-  await expect.poll(() => view!.renderer.scale).toBeCloseTo(0.7);
   const doc = view!.renderer.getContents().find((c) => c.index === 0)!.doc;
+  // The requested scale changes before the bitmap and OCR nodes commit.
+  // Start the gesture on the final glyph geometry of both visible pages.
   await expect
-    .poll(() => getComputedStyle(doc.defaultView!.frameElement!).pointerEvents)
-    .toBe('auto');
+    .poll(
+      () =>
+        view!.renderer
+          .getContents()
+          .filter(
+            (c) =>
+              (c.index === 0 || c.index === 1) &&
+              Number(c.doc.documentElement.style.getPropertyValue('--total-scale-factor')) ===
+                0.7 &&
+              getComputedStyle(c.doc.defaultView!.frameElement!).transform === 'none' &&
+              getComputedStyle(c.doc.defaultView!.frameElement!).pointerEvents === 'auto',
+          ).length,
+    )
+    .toBe(2);
   const bounds = view!.getBoundingClientRect();
   const from = point(words(doc)[0]!, false);
   const before = view!.renderer.scrollTop;

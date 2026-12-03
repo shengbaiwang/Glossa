@@ -7,12 +7,15 @@ import {
 const workerContext: DedicatedWorkerGlobalScope = self as unknown as DedicatedWorkerGlobalScope;
 
 workerContext.onmessage = async (event: MessageEvent<TxtConverterWorkerRequest>) => {
-  if (event.data.type !== 'convert') return;
-
   const { file, author, language } = event.data.payload;
 
   try {
     const converter = new TxtToEpubConverter();
+    if (event.data.type === 'reading') {
+      const entries = await converter.readingEntries(file);
+      workerContext.postMessage({ type: 'reading', entries } satisfies TxtConverterWorkerResponse);
+      return;
+    }
     const result = await converter.convert({ file, author, language });
     const epubBuffer = await result.file.arrayBuffer();
     const response: TxtConverterWorkerResponse = {

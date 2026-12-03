@@ -253,7 +253,10 @@ describe('sel utilities', () => {
 
       const rect: Rect = { top: 0, right: 1024, bottom: 768, left: 0 };
       const result = getPosition(mockRange, rect, 10);
-      // 'down' = anchored below the visible last line, not the off-screen start.
+      expect(getPosition(mockRange, rect, 10, true)).toEqual({
+        point: { x: 306, y: 210 },
+        dir: 'right',
+      });
       expect(result.dir).toBe('down');
       expect(result.point.x).toBeGreaterThan(0);
     });

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { StatisticsDb } from '@/services/statistics/statisticsDb';
-import type { ReadingInterval } from '@/types/statistics';
+import type { ActiveReadingSpan, ReadingInterval } from '@/types/statistics';
 import type { AppService } from '@/types/system';
 
 export interface ReadingSession {
@@ -20,18 +20,19 @@ type Action =
 
 interface Snapshot {
   activeSessionId: string | null;
+  activeSpan?: ActiveReadingSpan | null;
   intervals: ReadingInterval[];
 }
 
 export const emptyStatus = {
   activeSessionId: null as string | null,
+  activeSpan: null as ActiveReadingSpan | null,
   error: false,
 };
 
 export class ReadingTimeClient {
   private status = emptyStatus;
   private writes: Promise<void> = Promise.resolve();
-  private pendingCheckpoint = false;
   private observer: Promise<() => void> | undefined;
   private generation = 0;
   private running = false;
@@ -82,10 +83,7 @@ export class ReadingTimeClient {
     const persist = async () => {
       try {
         let snapshot = await response;
-        if (generation === this.generation) {
-          this.publish({ activeSessionId: snapshot.activeSessionId });
-        }
-        if (snapshot.intervals.length || this.pendingCheckpoint) {
+        if (snapshot.intervals.length) {
           const db = await StatisticsDb.open(this.app);
           while (snapshot.intervals.length) {
             const intervals = snapshot.intervals;
@@ -94,15 +92,19 @@ export class ReadingTimeClient {
               activity: { type: 'ack', ids: intervals.map(({ id }) => id) },
             });
           }
-          if (this.pendingCheckpoint || action.type === 'pause' || action.type === 'disable') {
-            this.pendingCheckpoint = true;
-            await db.checkpoint();
-            this.pendingCheckpoint = false;
+          if (action.type === 'pause' || action.type === 'disable' || !snapshot.activeSessionId) {
+            await db.checkpoint().catch(() => {});
           }
         }
-        if (!this.pendingCheckpoint) this.publish({ error: false });
+        if (generation === this.generation) {
+          this.publish({
+            activeSessionId: snapshot.activeSessionId,
+            activeSpan: snapshot.activeSpan ?? null,
+            error: false,
+          });
+        }
       } catch {
-        this.publish({ error: true });
+        if (generation === this.generation) this.publish({ error: true });
       }
     };
     this.writes = this.writes.then(persist);

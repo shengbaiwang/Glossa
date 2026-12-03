@@ -28,7 +28,7 @@
 //     JS bridge can build a one-entry prefetch (synthetic container.xml
 //     + OPF) and inject it into `DocumentLoader.open()`. Without this
 //     piggy-back the import path would either (a) re-open the zip from
-//     `parse_epub_full` to populate the prefetch, doing zip+md5+OPF
+//     `parse_epub_full` to populate the prefetch, doing ZIP and OPF
 //     work twice, or (b) skip the prefetch and let foliate-js inflate
 //     the OPF through zip.js. (a) was wasteful, (b) is correct but
 //     wastes the OPF bytes we already have in hand. nav/ncx/sizes are
@@ -37,8 +37,7 @@
 //     paying for them is an open-path concern (`parse_epub_full`).
 //
 // Returned to JS via the parse_epub_metadata Tauri command. The JS side
-// continues to drive sectioned reading at runtime, so this module is
-// import-only and never opened on the reader hot path.
+// continues to drive sectioned reading at runtime using parse_epub_full below.
 
 use percent_encoding::percent_decode;
 use quick_xml::events::Event;
@@ -185,46 +184,13 @@ fn extract_epub_cover_full_sync(file_path: &str) -> Result<RawCoverImage, String
 // ---------------------------------------------------------------------------
 // parse_epub_full: open hot path (replaces zip.js + foliate EPUB.init() prelude)
 //
-// On Tauri, the original JS-side `DocumentLoader.open()` for EPUB files spends
-// ~1.5-1.7 s on:
-//   1. @zip.js/zip.js BlobReader + ZipReader central-directory parse over the
-//      whole file (the iOS WebView is markedly slower than Rust's `zip` crate
-//      at this for large books);
-//   2. unzip + read of META-INF/container.xml, the OPF, and the nav/ncx file;
-//   3. DOMParser + parseNav/parseNCX in WebView XML stack.
-//
-// `parse_epub_full` collapses (1) and (2) into a single Rust call: it opens
-// the zip once on the blocking pool, returns the OPF bytes, the nav/ncx bytes,
-// the resolved nav/ncx zip paths, and the uncompressed-size of every manifest
-// item keyed by its OPF-relative href. The JS side then:
-//   - hands those bytes straight to foliate-js (DOMParser + Resources +
-//     parseNav/parseNCX) — *no* re-implementation of CFI, TOC, or manifest
-//     resolution happens in Rust, so cache compatibility (BookNav,
-//     annotations, reading progress) is preserved bit-for-bit;
-//   - looks up `getSize(href)` from the returned size map instead of opening
-//     the zip again from JS;
-//   - retains @zip.js/zip.js *only* for lazy `loadText`/`loadBlob` of section
-//     bodies at runtime (the unavoidable WebView-side work — we can't shovel
-//     each section over IPC without paying per-call overhead).
-//
-// Notes:
-//   - We deliberately do NOT compute spine CFIs or build the TOC tree in
-//     Rust. foliate-js's `CFI.fromElements` and `parseNav`/`parseNCX` walk
-//     the live DOM with subtle filtering rules (cfi-inert, NodeFilter, etc.)
-//     that we want to keep as the single source of truth across cache
-//     versions. The OPF (and toc.ncx / nav.xhtml) is small XML — re-parsing
-//     it once in the WebView is cheap; what was expensive was *finding* it
-//     and unzipping it.
-//   - Encryption isn't handled here (yet). Encrypted EPUBs fall back to the
-//     foliate-js path; in practice Readest's EPUBs aren't encrypted.
-// ---------------------------------------------------------------------------
+// Read the central directory once. Return stored/deflated payload ranges and
+// prefetch the OPF and navigation XML. Foliate retains ownership of metadata,
+// CFI and navigation semantics. Other ZIP methods use the existing JS loader.
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParsedEpubFull {
-    /// partialMD5 — same algorithm as `parse_epub_metadata`. Returned here so
-    /// open-hot-path callers don't need a second IPC round-trip just to hash.
-    pub partial_md5: String,
     /// OPF zip path (e.g. "OEBPS/content.opf"). foliate-js needs this to
     /// resolve relative hrefs in the manifest.
     pub opf_path: String,
@@ -243,10 +209,18 @@ pub struct ParsedEpubFull {
     pub ncx_path: Option<String>,
     /// Raw toc.ncx bytes when `ncx_path` is `Some`.
     pub ncx_bytes: Option<Vec<u8>>,
-    /// Map: OPF-resolved href (e.g. "OEBPS/text/chapter1.xhtml") →
-    /// uncompressedSize from the zip central directory. JS uses this for
-    /// `getSize(item.href)` without re-opening the zip.
-    pub sizes: std::collections::HashMap<String, u64>,
+    /// Physical entry order also determines the fallback cover when several match.
+    pub entries: Vec<EpubEntry>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpubEntry {
+    filename: String,
+    size: u64,
+    offset: u64,
+    compressed: u64,
+    deflated: bool,
 }
 
 #[tauri::command]
@@ -263,8 +237,6 @@ fn parse_epub_full_sync(file_path: &str) -> Result<ParsedEpubFull, String> {
     if !path.exists() {
         return Err(format!("file not found: {file_path}"));
     }
-
-    let partial_md5 = compute_partial_md5(path).map_err(|e| format!("partial_md5 failed: {e}"))?;
 
     let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
     let mut zip = ZipArchive::new(file).map_err(|e| format!("zip open failed: {e}"))?;
@@ -291,39 +263,43 @@ fn parse_epub_full_sync(file_path: &str) -> Result<ParsedEpubFull, String> {
     // will fall back to NCX or to an empty TOC.
     let nav_bytes = nav_path
         .as_deref()
-        .and_then(|p| read_zip_entry(&mut zip, p).ok());
+        .and_then(|p| read_by_name(&mut zip, p).ok());
 
     let ncx_bytes = ncx_path
         .as_deref()
-        .and_then(|p| read_zip_entry(&mut zip, p).ok());
+        .and_then(|p| read_by_name(&mut zip, p).ok());
 
-    // Build the size map from the central directory. We key by zip path
-    // (OPF-relative href, normalized via resolve_relative on the JS side).
-    // Walking the central directory in Rust is essentially free here — the
-    // entries() iterator pulls from the cached metadata, no decompression.
-    let mut sizes: std::collections::HashMap<String, u64> =
-        std::collections::HashMap::with_capacity(zip.len());
+    let mut entries = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
-        let entry = match zip.by_index_raw(i) {
-            Ok(e) => e,
-            // by_index_raw can fail on encrypted entries; skip silently.
-            Err(_) => continue,
-        };
+        let entry = zip.by_index_raw(i).map_err(|e| format!("zip entry: {e}"))?;
         if entry.is_dir() {
             continue;
         }
-        sizes.insert(entry.name().to_string(), entry.size());
+        if entry.encrypted() {
+            return Err("encrypted zip entry".into());
+        }
+        let deflated = match entry.compression() {
+            zip::CompressionMethod::Stored => false,
+            zip::CompressionMethod::Deflated => true,
+            _ => return Err("unsupported zip compression".into()),
+        };
+        entries.push(EpubEntry {
+            filename: entry.name().to_owned(),
+            size: entry.size(),
+            offset: entry.data_start(),
+            compressed: entry.compressed_size(),
+            deflated,
+        });
     }
 
     Ok(ParsedEpubFull {
-        partial_md5,
         opf_path,
         opf_bytes,
         nav_path,
         nav_bytes,
         ncx_path,
         ncx_bytes,
-        sizes,
+        entries,
     })
 }
 
@@ -331,6 +307,24 @@ fn parse_epub_full_sync(file_path: &str) -> Result<ParsedEpubFull, String> {
 struct LocatedTocSources {
     nav_href: Option<String>,
     ncx_href: Option<String>,
+}
+
+type XmlAttribute = (Vec<u8>, Vec<u8>);
+
+fn xml_attributes(
+    element: &quick_xml::events::BytesStart<'_>,
+    decoder: quick_xml::encoding::Decoder,
+) -> Result<Vec<XmlAttribute>, String> {
+    element
+        .attributes()
+        .flatten()
+        .map(|attr| {
+            let value = attr
+                .decode_and_unescape_value(decoder)
+                .map_err(|e| format!("xml attribute: {e}"))?;
+            Ok((attr.key.as_ref().to_vec(), value.into_owned().into_bytes()))
+        })
+        .collect()
 }
 
 /// Single-pass streaming scan of the OPF bytes to extract the nav document
@@ -368,7 +362,7 @@ fn locate_toc_sources(opf_bytes: &[u8]) -> Result<LocatedTocSources, String> {
     let mut in_manifest = false;
     let mut in_spine = false;
 
-    let process_item = |attrs: &[(Vec<u8>, Vec<u8>)],
+    let process_item = |attrs: &[XmlAttribute],
                         manifest: &mut HashMap<String, Item>,
                         nav_href: &mut Option<String>| {
         let mut id = String::new();
@@ -393,7 +387,7 @@ fn locate_toc_sources(opf_bytes: &[u8]) -> Result<LocatedTocSources, String> {
         }
     };
 
-    let process_spine = |attrs: &[(Vec<u8>, Vec<u8>)], spine_toc_id: &mut Option<String>| {
+    let process_spine = |attrs: &[XmlAttribute], spine_toc_id: &mut Option<String>| {
         for (k, v) in attrs {
             if k.as_slice() == b"toc" {
                 *spine_toc_id = Some(String::from_utf8_lossy(v).into_owned());
@@ -410,18 +404,10 @@ fn locate_toc_sources(opf_bytes: &[u8]) -> Result<LocatedTocSources, String> {
                     in_manifest = true;
                 } else if name == b"spine" {
                     in_spine = true;
-                    let attrs: Vec<(Vec<u8>, Vec<u8>)> = e
-                        .attributes()
-                        .flatten()
-                        .map(|a| (a.key.as_ref().to_vec(), a.value.into_owned()))
-                        .collect();
+                    let attrs = xml_attributes(&e, reader.decoder())?;
                     process_spine(&attrs, &mut spine_toc_id);
                 } else if in_manifest && name == b"item" {
-                    let attrs: Vec<(Vec<u8>, Vec<u8>)> = e
-                        .attributes()
-                        .flatten()
-                        .map(|a| (a.key.as_ref().to_vec(), a.value.into_owned()))
-                        .collect();
+                    let attrs = xml_attributes(&e, reader.decoder())?;
                     process_item(&attrs, &mut manifest, &mut nav_href);
                 }
             }
@@ -528,7 +514,10 @@ fn read_rootfile_path<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<String,
                 if local_name_eq(e.name().as_ref(), b"rootfile") {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"full-path" {
-                            return Ok(String::from_utf8_lossy(&attr.value).into_owned());
+                            return attr
+                                .decode_and_unescape_value(reader.decoder())
+                                .map(Cow::into_owned)
+                                .map_err(|e| format!("rootfile path: {e}"));
                         }
                     }
                 }
@@ -591,8 +580,7 @@ fn parse_opf_cover_inputs(bytes: &[u8]) -> Result<OpfCoverInputs, String> {
     let mut in_manifest = false;
 
     let process_manifest_item =
-        |attrs: &[(Vec<u8>, Vec<u8>)],
-         manifest: &mut std::collections::HashMap<String, ManifestItem>| {
+        |attrs: &[XmlAttribute], manifest: &mut std::collections::HashMap<String, ManifestItem>| {
             let mut id = String::new();
             let mut item = ManifestItem::default();
             for (k, v) in attrs {
@@ -609,7 +597,7 @@ fn parse_opf_cover_inputs(bytes: &[u8]) -> Result<OpfCoverInputs, String> {
             }
         };
 
-    let process_meta_cover = |attrs: &[(Vec<u8>, Vec<u8>)], cover_id: &mut Option<String>| {
+    let process_meta_cover = |attrs: &[XmlAttribute], cover_id: &mut Option<String>| {
         // Only the legacy OPF2 `<meta name="cover" content="<id>"/>` form is
         // relevant — EPUB3 `<meta property=...>` carries metadata like
         // dcterms:* that we leave to foliate-js.
@@ -638,11 +626,7 @@ fn parse_opf_cover_inputs(bytes: &[u8]) -> Result<OpfCoverInputs, String> {
                 } else if name == b"manifest" {
                     in_manifest = true;
                 } else if (in_manifest && name == b"item") || (in_metadata && name == b"meta") {
-                    let attrs: Vec<(Vec<u8>, Vec<u8>)> = e
-                        .attributes()
-                        .flatten()
-                        .map(|a| (a.key.as_ref().to_vec(), a.value.into_owned()))
-                        .collect();
+                    let attrs = xml_attributes(&e, reader.decoder())?;
                     if name == b"item" {
                         process_manifest_item(&attrs, &mut out.manifest);
                     } else {
@@ -769,10 +753,23 @@ fn resolve_relative(opf_path: &str, href: &str) -> String {
         Some(idx) => &opf_path[..idx],
         None => "",
     };
-    let joined = if dir.is_empty() {
-        href.to_string()
+    // The OPF path is already a literal ZIP name. Decode only the URI
+    // components of its reference, without turning %2F into a separator.
+    let decoded: Vec<_> = href
+        .split('/')
+        .map(|part| {
+            let value = percent_decode(part.as_bytes()).decode_utf8();
+            match value {
+                Ok(text) if !text.contains('/') => text,
+                _ => Cow::Borrowed(part),
+            }
+        })
+        .collect();
+    let path = decoded.join("/");
+    let joined = if dir.is_empty() || href.starts_with('/') {
+        path
     } else {
-        format!("{dir}/{href}")
+        format!("{dir}/{path}")
     };
     normalize_zip_path(&joined)
 }
@@ -1363,6 +1360,46 @@ mod tests {
         let inputs = parse_opf_cover_inputs(&bytes).expect("opf parses through BOM");
         assert_eq!(inputs.cover_id.as_deref(), Some("cv"));
         assert!(inputs.manifest.contains_key("cv"));
+    }
+
+    #[test]
+    fn prefetch_uses_literal_zip_paths_for_xml_and_uri_escapes() {
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("glossa-prefetch-{}.epub", std::process::id()));
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for (entry, content) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="书 &amp; #50%25/package.opf"/></rootfiles></container>"#,
+            ),
+            (
+                "书 & #50%25/package.opf",
+                r#"<package><manifest><item id="nav" properties="nav" href="nav%23%25 &amp; 甲.xhtml"/><item id="ncx" href="list%2523.ncx" media-type="application/x-dtbncx+xml"/></manifest><spine toc="ncx"/></package>"#,
+            ),
+            ("书 & #50%25/nav#% & 甲.xhtml", "nav"),
+            ("书 & #50%25/list%23.ncx", "ncx"),
+            ("书 & #50%25/list%2523.ncx", "different entry"),
+        ] {
+            zip.start_file(entry, opts).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        drop(zip.finish().unwrap());
+        let result = parse_epub_full_sync(path.to_str().unwrap());
+        std::fs::remove_file(path).unwrap();
+        let prefetched = result.unwrap();
+        assert_eq!(prefetched.opf_path, "书 & #50%25/package.opf");
+        assert_eq!(
+            prefetched.nav_path.as_deref(),
+            Some("书 & #50%25/nav#% & 甲.xhtml")
+        );
+        assert_eq!(prefetched.nav_bytes.as_deref(), Some(b"nav".as_slice()));
+        assert_eq!(
+            prefetched.ncx_path.as_deref(),
+            Some("书 & #50%25/list%23.ncx")
+        );
+        assert_eq!(prefetched.ncx_bytes.as_deref(), Some(b"ncx".as_slice()));
     }
 
     #[test]

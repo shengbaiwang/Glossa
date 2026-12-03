@@ -23,7 +23,8 @@ const extractParens = (text: string): { open: string; content: string; close: st
   return { open, content, close };
 };
 
-const escapeAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+const escapeAttr = (s: string) =>
+  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 // Tags that are safe to keep — they don't change font size or layout dimensions.
 const SAFE_TAGS = new Set([
@@ -49,9 +50,9 @@ const SIZE_STYLE_PROPS =
  * Strip tags that affect font size/layout, keep safe styling tags.
  * Returns { html: sanitized HTML string, text: plain text for measurement }.
  */
-const sanitizeInnerHTML = (innerHtml: string): { html: string; text: string } => {
+export const sanitizeWarichuHTML = (innerHtml: string): { html: string; text: string } => {
   // Use a temporary element to parse the HTML properly
-  const tmp = document.createElement('div');
+  const tmp = document.createElement('template');
   tmp.innerHTML = innerHtml;
 
   const processNode = (node: Node): { html: string; text: string } => {
@@ -111,7 +112,7 @@ const sanitizeInnerHTML = (innerHtml: string): { html: string; text: string } =>
 
   let html = '';
   let text = '';
-  for (const child of Array.from(tmp.childNodes)) {
+  for (const child of Array.from(tmp.content.childNodes)) {
     const r = processNode(child);
     html += r.html;
     text += r.text;
@@ -126,12 +127,13 @@ const WARICHU_ELEMENT_REGEX = /<warichu(?:\s[^>]*)?>([\s\S]*?)<\/warichu>/gi;
 
 export const warichuTransformer: Transformer = {
   name: 'warichu',
-  transform: async (ctx) => {
+  enabled: (ctx) => /warichu/i.test(ctx.content),
+  transform: (ctx) => {
     let result = ctx.content;
     if (!/warichuu?|<warichu/i.test(result)) return result;
 
     const replace = (_: string, innerText: string) => {
-      const { html, text } = sanitizeInnerHTML(innerText);
+      const { html, text } = sanitizeWarichuHTML(innerText);
       if (!text) return '';
       const { open, content, close } = extractParens(text);
       // Also extract parens from the HTML version, keeping tags intact
@@ -142,7 +144,7 @@ export const warichuTransformer: Transformer = {
         ` data-close="${escapeAttr(close)}"` +
         ` data-text="${escapeAttr(content)}"` +
         ` data-html="${escapeAttr(htmlParens)}"` +
-        `>${open}${content}${close}</span>`
+        `>${escapeAttr(open + content + close)}</span>`
       );
     };
 

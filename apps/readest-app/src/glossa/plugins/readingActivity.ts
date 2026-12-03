@@ -295,8 +295,8 @@ export function observeReadingSurface(
     signal,
   });
   const relocate = (event: Event) => {
-    const { reason } = (event as CustomEvent).detail;
-    const next = view.lastLocation?.cfi;
+    const { reason, cfi } = (event as CustomEvent).detail;
+    const next = cfi ?? view.lastLocation?.cfi;
     const changed = next && next !== lastLocation;
     lastLocation = next;
     if (
@@ -310,9 +310,7 @@ export function observeReadingSurface(
     emit(scrolledReasons.has(reason) ? 'scroll' : 'turn');
     if (gesture.kind !== 'scroll') gesture = undefined;
   };
-  // Foliate's public relocate event omits the renderer's reason. The renderer
-  // dispatches after Foliate has updated lastLocation.
-  renderer.addEventListener('relocate', relocate, { signal });
+  view.addEventListener('relocate', relocate, { signal });
   document.addEventListener(
     'keydown',
     (event) => {

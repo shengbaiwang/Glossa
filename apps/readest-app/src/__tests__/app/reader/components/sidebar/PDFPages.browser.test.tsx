@@ -215,3 +215,32 @@ it('moves thumbnail focus through virtual pages with arrows and Home/End before 
   await userEvent.keyboard('{Home}');
   await waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('Page 1'));
 });
+
+it('retains a nearby page URL across a scroll and revokes it after a distant jump', async () => {
+  view.renderer.index = 0;
+  const book = {
+    sections: Array.from({ length: 200 }, () => ({})),
+    getPDFThumbnail: async () => new Blob(['tile']),
+  } as unknown as BookDoc;
+  const revoke = vi.spyOn(URL, 'revokeObjectURL');
+  try {
+    const { container } = render(
+      <aside style={{ width: 300, height: 505 }}>
+        <PDFPages bookKey='retention' bookDoc={book} />
+      </aside>,
+    );
+    const firstImage = () => container.querySelector<HTMLImageElement>('[data-pdf-page="0"] img');
+    await waitFor(() => expect(firstImage()).toBeTruthy());
+    const initial = firstImage()!.src;
+    const scroller = container.querySelector<HTMLDivElement>('.glossa-pdf-page-scroller')!;
+    scroller.scrollTop = 464;
+    await waitFor(() => expect(container.querySelector('[data-pdf-page="6"] img')).toBeTruthy());
+    scroller.scrollTop = 0;
+    await waitFor(() => expect(firstImage()?.src).toBe(initial));
+    expect(revoke).not.toHaveBeenCalledWith(initial);
+    scroller.scrollTop = 232 * 75;
+    await waitFor(() => expect(revoke).toHaveBeenCalledWith(initial));
+  } finally {
+    revoke.mockRestore();
+  }
+});

@@ -37,6 +37,7 @@ export interface SectionFragment {
 }
 
 export interface SectionItem {
+  readingSize?: number;
   id: string;
   cfi: string;
   size: number;
@@ -46,6 +47,7 @@ export interface SectionItem {
   pageSpread?: 'left' | 'right' | 'center' | '';
   fragments?: Array<SectionFragment>;
 
+  resolveHref?: (href: string) => string;
   loadText?: () => Promise<string | null>;
   createDocument: () => Promise<Document>;
 
@@ -118,6 +120,7 @@ export interface BookDoc {
     region?: { x: number; y: number; width: number; height: number },
     signal?: AbortSignal,
   ): Promise<Blob>;
+  getPDFThumbnail?(index: number, width: number, signal?: AbortSignal): Promise<Blob>;
   pdfCache?: PDFCache;
   getPDFText?(index: number): Promise<string>;
   getPDFPrintedPage?(index: number): Promise<{ number: number; total: number } | null>;
@@ -193,6 +196,7 @@ export interface DocumentLoaderOptions {
   pdfOCR?: (index: number) => Promise<OCRPage | null>;
   /** Only an active reader may automatically recognize loaded scan pages. */
   autoPDFOCR?: boolean;
+  pdfFingerprint?: string;
   pdfOwner?: import('@/services/pdfEnhancement').PDFCacheOwner;
   /** Import parsing defers sidecar loading to the separate contents task. */
   loadPDFCache?: boolean;
@@ -205,6 +209,7 @@ export class DocumentLoader {
   private nativeFilePath?: string;
   private pdfOCR?: (index: number) => Promise<OCRPage | null>;
   private autoPDFOCR: boolean;
+  private pdfFingerprint?: string;
   private pdfOwner?: import('@/services/pdfEnhancement').PDFCacheOwner;
   private loadPDFCache: boolean;
   private importOnly: boolean;
@@ -214,6 +219,7 @@ export class DocumentLoader {
     this.nativeFilePath = options.nativeFilePath;
     this.pdfOCR = options.pdfOCR;
     this.autoPDFOCR = options.autoPDFOCR ?? false;
+    this.pdfFingerprint = options.pdfFingerprint;
     this.pdfOwner = options.pdfOwner;
     this.loadPDFCache = options.loadPDFCache ?? true;
     this.importOnly = options.importOnly ?? false;
@@ -267,10 +273,7 @@ export class DocumentLoader {
     );
   }
 
-  private async makeZipLoader(prefetch?: {
-    textCache?: Map<string, string>;
-    sizes?: Map<string, number>;
-  }) {
+  private async makeZipLoader() {
     const getComment = async (): Promise<string | null> => {
       const EOCD_SIGNATURE = [0x50, 0x4b, 0x05, 0x06];
       const maxEOCDSearch = 1024 * 64;
@@ -331,17 +334,6 @@ export class DocumentLoader {
       !entry.directory ? entry.getData(new BlobWriter(type!)) : null,
     );
 
-    // Prefetch fast-path: foliate-js's EPUB.init() reads container.xml,
-    // the OPF, the EPUB3 nav and (if present) the NCX via this very
-    // `loadText`. On Tauri we already have those bytes in memory from
-    // the Rust `parse_epub_full` command, so we hand them back without
-    // touching zip.js. Anything not in the cache falls through to the
-    // original zip.js path (CSS/HTML/font assets the reader pulls
-    // lazily as the user actually reads stay on the slow path, which
-    // is fine -- they're also tiny per-call and async).
-    const textCache = prefetch?.textCache;
-    const sizesOverride = prefetch?.sizes;
-
     // In-flight dedupe for spine-text loads.
     //
     // foliate-js's `Section` exposes both `loadText()` and `createDocument()`
@@ -376,18 +368,8 @@ export class DocumentLoader {
       return wrapped;
     };
 
-    const loadText = textCache
-      ? (name: string, ...args: [string?]) => {
-          const cached = textCache.get(name);
-          if (cached !== undefined) return Promise.resolve(cached);
-          return dedupedZipLoadText(name, ...args);
-        }
-      : dedupedZipLoadText;
-
-    const getSize = sizesOverride
-      ? (name: string) => sizesOverride.get(name) ?? getEntry(name)?.uncompressedSize ?? 0
-      : (name: string) => getEntry(name)?.uncompressedSize ?? 0;
-
+    const loadText = dedupedZipLoadText;
+    const getSize = (name: string) => getEntry(name)?.uncompressedSize ?? 0;
     return { entries, loadText, loadBlob, getSize, getComment, sha1: undefined };
   }
 
@@ -439,45 +421,26 @@ export class DocumentLoader {
       throw new Error('File is empty');
     }
     try {
-      // A raw .txt has no binary book format, so the checks below all miss and
-      // `book` stays null. Convert it to EPUB in-memory first (the same
-      // conversion the import path runs) and parse that. The managed library
-      // stores the already-converted EPUB, but the Android "Open with" transient
-      // path points the book at the original .txt, so it reaches us unconverted.
-      // Markdown is rendered to HTML at runtime (no EPUB conversion). Check
-      // this BEFORE isTxt() — a .md served as text/plain would otherwise be
-      // grabbed by the TXT->EPUB path above.
+      // Markdown can also arrive with a text/plain MIME type.
       if (this.isMd()) {
         const { makeMarkdownBook } = await import('@/utils/md');
         return { book: await makeMarkdownBook(this.file), format: 'MD' };
       }
       if (this.isTxt()) {
-        const { TxtToEpubConverter } = await import('@/utils/txt');
-        const { file: epubFile } = await new TxtToEpubConverter().convert({ file: this.file });
-        return await new DocumentLoader(epubFile).open();
-      }
-      if (await this.isZip()) {
-        // EPUB-only fast path: ask Rust to pre-read OPF/nav/ncx + sizes.
-        // CBZ/FBZ skip this -- they have no OPF and Rust has no parser
-        // for them. We probe `isEPUBLike()` (= isZip but not CBZ/FBZ)
-        // so the prefetch RPC only fires when it can actually be used.
-        const isEPUBLike = !this.isCBZ() && !this.isFBZ();
-        let prefetch: { textCache: Map<string, string>; sizes: Map<string, number> } | undefined;
-        if (isEPUBLike && this.nativeFilePath) {
-          const { tryNativePrefetchEpub } = await import('@/utils/tauriEpubBridge');
-          const native = await tryNativePrefetchEpub(this.nativeFilePath);
-          if (native) {
-            prefetch = { textCache: native.textCache, sizes: native.sizes };
-          }
-        }
-        const loader = await this.makeZipLoader(prefetch);
-        const { entries } = loader;
-
+        const [{ txtReadingLoader }, { EPUB }] = await Promise.all([
+          import('@/utils/txt-worker'),
+          import('foliate-js/epub.js'),
+        ]);
+        book = await new EPUB(await txtReadingLoader(this.file)).init();
+        format = 'EPUB';
+      } else if (await this.isZip()) {
         if (this.isCBZ()) {
           const { makeComicBook } = await import('foliate-js/comic-book.js');
-          book = await makeComicBook(loader, this.file);
+          book = await makeComicBook(await this.makeZipLoader(), this.file);
           format = 'CBZ';
         } else if (this.isFBZ()) {
+          const loader = await this.makeZipLoader();
+          const { entries } = loader;
           const entry = entries.find((entry) => entry.filename.endsWith(`.${EXTS.FB2}`));
           const blob = await loader.loadBlob((entry ?? entries[0]!).filename);
           const { makeFB2 } = await import('foliate-js/fb2.js');
@@ -485,7 +448,15 @@ export class DocumentLoader {
           format = 'FBZ';
         } else {
           const { EPUB } = await import('foliate-js/epub.js');
-          book = await new EPUB(loader).init();
+          let loader;
+          if (this.nativeFilePath) {
+            const { tryNativePrefetchEpub, nativeEpubLoader } = await import(
+              '@/utils/tauriEpubBridge'
+            );
+            const prefetch = await tryNativePrefetchEpub(this.nativeFilePath);
+            if (prefetch) loader = nativeEpubLoader(this.file, prefetch);
+          }
+          book = await new EPUB(loader ?? (await this.makeZipLoader())).init();
           format = 'EPUB';
         }
       } else if (await this.isPDF()) {
@@ -527,6 +498,14 @@ export class DocumentLoader {
         const { default: i18n } = await import('i18next');
         book = await makePDF(this.file, {
           importOnly: this.importOnly,
+          nativeThumbnail:
+            this.nativeFilePath && pdf.supportsLocalPDF()
+              ? (await import('@/services/pdfThumbnails')).nativePDFThumbnail(
+                  this.nativeFilePath,
+                  this.file,
+                  this.pdfFingerprint,
+                )
+              : undefined,
           loadOCR,
           recognizeOCR: reading
             ? async (index: number, current: () => boolean) => {

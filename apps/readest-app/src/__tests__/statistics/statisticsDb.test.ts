@@ -270,6 +270,9 @@ it('reopens committed reading intervals alongside an existing KOReader database'
       durationMs: 4000,
     };
     await legacy.appendReadingIntervals([interval]);
+    const select = vi.spyOn(oldDb, 'select');
+    await expect(legacy.checkpoint()).resolves.toBeUndefined();
+    expect(select).toHaveBeenCalledWith('PRAGMA wal_checkpoint(TRUNCATE)');
     await legacy.close();
 
     reopened = await NodeDatabaseService.open(file);
@@ -287,4 +290,59 @@ it('reopens committed reading intervals alongside an existing KOReader database'
     await reopened?.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it('merges only the uncommitted tail across midnight after a second connection commits', async ({
+  onTestFinished,
+}) => {
+  const dir = await mkdtemp(join(tmpdir(), 'glossa-live-overlap-'));
+  const file = join(dir, 'statistics.db');
+  let reader: DatabaseService | undefined;
+  let writer: DatabaseService | undefined;
+  onTestFinished(async () => {
+    await reader?.close();
+    await writer?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  writer = await NodeDatabaseService.open(file);
+  await migrate(writer, getMigrations('statistics'));
+  reader = await NodeDatabaseService.open(file);
+  const stats = StatisticsDb.from(reader);
+  const day = new Date(2026, 10, 9);
+  const span = {
+    bookHash: 'book',
+    sessionId: 'session',
+    startMs: day.getTime() - 5000,
+    durationMs: 12000,
+  };
+  await StatisticsDb.from(writer).appendReadingIntervals([
+    { ...span, id: 'committed', durationMs: 6000 },
+  ]);
+  expect(await stats.getBookReadingTime('book', 'session', span)).toEqual({
+    bookMs: 12000,
+    sessionMs: 12000,
+  });
+  expect(await stats.getBookReadingTime('book', 'other', span)).toEqual({
+    bookMs: 12000,
+    sessionMs: 0,
+  });
+  expect(await stats.getReadingTimeSummary(day, span)).toEqual({
+    totalMs: 12000,
+    todayMs: 7000,
+    books: [{ bookHash: 'book', durationMs: 12000 }],
+  });
+  expect(await stats.getReadingTimeSummary(day, { ...span, durationMs: 500 })).toMatchObject({
+    totalMs: 6000,
+    todayMs: 1000,
+  });
+  expect(
+    await stats.getReadingTimeSummary(day, { ...span, bookHash: 'new', sessionId: 'new' }),
+  ).toEqual({
+    totalMs: 18000,
+    todayMs: 8000,
+    books: [
+      { bookHash: 'new', durationMs: 12000 },
+      { bookHash: 'book', durationMs: 6000 },
+    ],
+  });
 });

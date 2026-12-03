@@ -142,13 +142,12 @@ describe('computeBookNav (fragment-link TOC)', () => {
     const controller = new AbortController();
     const before = JSON.stringify(freshBook.toc);
     for (const section of freshBook.sections) {
-      const load = section.loadText?.bind(section);
-      if (load)
-        section.loadText = async () => {
-          const text = await load();
-          controller.abort();
-          return text;
-        };
+      const load = section.createDocument.bind(section);
+      section.createDocument = async () => {
+        const doc = await load();
+        controller.abort();
+        return doc;
+      };
     }
     await expect(
       computeBookNav(freshBook, { signal: controller.signal, background: true }),

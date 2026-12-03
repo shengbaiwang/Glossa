@@ -49,12 +49,11 @@ interface RustParsedEpubMetadata {
   opfBytes: number[] | Uint8Array;
 }
 interface RustParsedEpubFull {
-  partialMd5: string;
   opfPath: string;
   opfBytes: number[] | Uint8Array;
   navPath?: string | null;
   ncxPath?: string | null;
-  sizes: Record<string, number>;
+  entries: { filename: string; size: number }[];
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────
@@ -96,7 +95,7 @@ const navFragmentMap = (
   Object.fromEntries(
     Object.entries(nav.sections).map(([id, sec]) => [
       id,
-      sec.fragments.map((f) => ({ href: f.href, cfi: f.cfi, size: f.size })),
+      (sec.fragments ?? []).map((f) => ({ href: f.href, cfi: f.cfi, size: f.size })),
     ]),
   );
 
@@ -168,7 +167,7 @@ describe('parse_epub_metadata: partialMD5 + cover + OPF parity', () => {
   }
 });
 
-// ─── 2. Open-path prefetch parity (parse_epub_full size table + md5) ──────
+// ─── 2. Open-path prefetch parity (parse_epub_full entry ranges) ──────
 describe('parse_epub_full parity with the foliate-js zip loader', () => {
   for (const name of EPUB_FIXTURES) {
     it(`returns a coherent OPF + size table matching foliate-js: ${name}`, async () => {
@@ -180,8 +179,7 @@ describe('parse_epub_full parity with the foliate-js zip loader', () => {
       })) as RustParsedEpubFull;
       const js = await openEpub(file);
 
-      // Same hash from both Rust commands and from JS.
-      expect(full.partialMd5).toBe(await partialMD5(file));
+      expect(full).not.toHaveProperty('partialMd5');
 
       // OPF bytes decode to a real package document.
       const opfXml = new TextDecoder('utf-8').decode(
@@ -196,7 +194,9 @@ describe('parse_epub_full parity with the foliate-js zip loader', () => {
       // uncompressed sizes must agree (foliate computes getSize from the same
       // zip central directory when the prefetch is absent).
       for (const section of js.sections) {
-        expect(full.sizes[section.id]).toBe(section.size);
+        expect(full.entries.find((entry) => entry.filename === section.id)?.size).toBe(
+          section.size,
+        );
       }
     });
   }
@@ -214,7 +214,6 @@ describe('book open + TOC enrichment parity (native prefetch vs foliate-js)', ()
       const prefetch = await tryNativePrefetchEpub(diskPath(name));
       expect(prefetch).not.toBeNull();
       expect(prefetch!.textCache.has('META-INF/container.xml')).toBe(true);
-      expect(prefetch!.partialMd5).toBe(await partialMD5(makeFile(buf, name)));
 
       // Open the same file both ways. Separate File objects so the two zip
       // loaders don't share any state.

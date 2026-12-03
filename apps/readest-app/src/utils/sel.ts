@@ -261,15 +261,30 @@ export const getPosition = (
     ? frameRect(frame, targetRect, sx, sy)
     : frameRect(frame, rects.at(-1), sx, sy);
 
+  const midX = (r: Rect) => (r.left + r.right) / 2;
+  const midY = (r: Rect) => (r.top + r.bottom) / 2;
+  const inFrame = (px: number, py: number) =>
+    px > rect.left && px < rect.right && py > rect.top && py < rect.bottom;
+  const startInView = inFrame(midX(first), midY(first));
+  const endInView = inFrame(midX(last), midY(last));
+  const lastVisibleLine = () => {
+    for (let i = rects.length - 1; i >= 0; i--) {
+      const line = frameRect(frame, rects[i]!, sx, sy);
+      if (inFrame(midX(line), midY(line))) return line;
+    }
+    return undefined;
+  };
+
   if (isVertical) {
-    const leftSpace = first.left - rect.left;
-    const rightSpace = rect.right - first.right;
+    const line = startInView ? first : endInView ? last : (lastVisibleLine() ?? first);
+    const leftSpace = line.left - rect.left;
+    const rightSpace = rect.right - line.right;
     const dir = leftSpace > rightSpace ? 'left' : 'right';
     const position = {
       point: constrainPointWithinRect(
         {
-          x: dir === 'left' ? first.left - rect.left - 6 : first.right - rect.left + 6,
-          y: (first.top + first.bottom) / 2 - rect.top,
+          x: dir === 'left' ? line.left - rect.left - 6 : line.right - rect.left + 6,
+          y: (line.top + line.bottom) / 2 - rect.top,
         },
         rect,
         paddingPx,
@@ -296,25 +311,11 @@ export const getPosition = (
     ),
     dir: 'down',
   } as Position;
-  // Decide which selection end is on-screen by testing its UNCLAMPED line-rect
-  // midpoint against the READING FRAME (`rect`) — not the window. A cross-page
-  // selection's off-screen start maps to a negative/sidebar x that is still
-  // inside the window, so a window-based check would wrongly read it "in view"
-  // and pin the popup off the visible page (#1354).
-  const midX = (r: Rect) => (r.left + r.right) / 2;
-  const midY = (r: Rect) => (r.top + r.bottom) / 2;
-  const inFrame = (px: number, py: number) =>
-    px > rect.left && px < rect.right && py > rect.top && py < rect.bottom;
-  const startInView = inFrame(midX(first), midY(first));
-  const endInView = inFrame(midX(last), midY(last));
   if (!startInView && !endInView) {
     // Multi-page selection: both ends are off the visible page, but the middle
     // may cross it. Anchor to the last on-screen line so the popup tracks the
     // visible part of the selection.
-    const v = rects
-      .map((r) => frameRect(frame, r, sx, sy))
-      .filter((r) => inFrame(midX(r), midY(r)))
-      .at(-1);
+    const v = lastVisibleLine();
     if (v) {
       return {
         point: constrainPointWithinRect(

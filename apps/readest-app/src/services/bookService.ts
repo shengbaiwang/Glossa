@@ -43,7 +43,7 @@ import { DEFAULT_BOOK_SEARCH_CONFIG, DEFAULT_FIXED_LAYOUT_VIEW_SETTINGS } from '
 import { isContentURI, isValidURL, makeSafeFilename } from '@/utils/misc';
 import { deserializeConfig, serializeConfig, serializeRawConfig } from '@/utils/serializer';
 import { ClosableFile } from '@/utils/file';
-import { TxtToEpubConverter } from '@/utils/txt';
+import { convertTxtToEpubWithFallback } from '@/utils/txt-worker';
 import { svg2png } from '@/utils/svg';
 import { normalizeMetadataIsbn } from '@/utils/isbn';
 import { resolveImportedMetadata } from '@/utils/importMetadata';
@@ -633,8 +633,7 @@ async function prepareBookImport(
           }
         }
         if (/\.txt$/i.test(filename)) {
-          const txt2epub = new TxtToEpubConverter();
-          ({ file: fileobj } = await txt2epub.convert({ file: fileobj }));
+          ({ file: fileobj } = await convertTxtToEpubWithFallback({ file: fileobj }));
         }
         if (!fileobj || fileobj.size === 0) {
           throw new Error('Invalid or empty book file');
@@ -680,6 +679,11 @@ async function prepareBookImport(
           usedNativeParser = true;
         } else {
           ({ book: loadedBook, format } = await new DocumentLoader(fileobj, {
+            nativeFilePath:
+              typeof file === 'string' && fileobj === originalFile && /\.pdf$/i.test(filename)
+                ? file
+                : undefined,
+            pdfFingerprint: contentFingerprint,
             loadPDFCache: false,
             importOnly: true,
           }).open());
@@ -1574,7 +1578,10 @@ const isBookNavArtifact = (value: unknown): value is BookNav =>
   isNavObject(value['sections']) &&
   Object.entries(value['sections']).every(
     ([id, section]) =>
-      isNavObject(section) && section['id'] === id && isNavItems(section['fragments'], true),
+      isNavObject(section) &&
+      section['id'] === id &&
+      (section['readingSize'] === undefined || isNavNumber(section['readingSize'])) &&
+      (section['fragments'] === undefined || isNavItems(section['fragments'], true)),
   );
 
 export async function loadBookNav(fs: FileSystem, book: Book): Promise<BookNav | null> {

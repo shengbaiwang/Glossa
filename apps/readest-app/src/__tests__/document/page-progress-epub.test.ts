@@ -106,8 +106,9 @@ describe('getCFIProgress with real EPUB', () => {
     expect(result!.fraction).toBeGreaterThanOrEqual(0);
   });
 
-  it('should return a larger fraction for a CFI at the end of a section', async () => {
-    const sectionIndex = book.sections!.findIndex((s) => s.linear !== 'no' && s.createDocument);
+  it('should return a larger fraction for a CFI at the end of a prose section', async () => {
+    // The first spine item is an illustrated cover with zero reading characters.
+    const sectionIndex = book.sections!.findIndex((s) => s.id.endsWith('/main0.xml'));
     const doc = await book.sections![sectionIndex]!.createDocument();
     const body = doc.body ?? doc.documentElement;
 

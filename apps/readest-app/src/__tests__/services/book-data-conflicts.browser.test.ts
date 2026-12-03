@@ -50,6 +50,17 @@ const tick = async () => {
   await new Promise((resolve) => setTimeout(resolve, 5));
 };
 
+test('creates independent edit IDs in a WebView exposing only getRandomValues', () => {
+  vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) });
+  try {
+    const first = newBookDataEdit().id;
+    expect(first).toMatch(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
+    expect(newBookDataEdit().id).not.toBe(first);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 test('durably keeps an explicit conversation edit after purge without reviving the main history', async () => {
   await deleteBook();
   await tick();

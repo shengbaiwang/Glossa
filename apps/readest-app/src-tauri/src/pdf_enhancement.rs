@@ -469,6 +469,8 @@ pub(crate) fn helper(app: &AppHandle) -> Result<PathBuf, String> {
     fs::create_dir_all(&dir).map_err(error)?;
     let path = dir.join(format!("ocr-{digest}"));
     // Verify even an existing worker; a writable cache must not supply executable code.
+    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+    let _install = INSTALL_LOCK.lock().map_err(error)?;
     let existing = fs::read(&path).ok();
     if existing.as_deref() != Some(bytes.as_slice()) {
         let tmp = dir.join(format!("ocr-{digest}.tmp"));

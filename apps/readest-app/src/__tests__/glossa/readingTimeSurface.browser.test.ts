@@ -60,6 +60,40 @@ describe('trusted reading surface', () => {
     }
   });
 
+  it('recognizes a trusted in-book link after Foliate publishes its destination', async () => {
+    const { book } = await new DocumentLoader(await fixture('epub')).open();
+    const view = document.createElement('foliate-view') as FoliateView;
+    view.style.cssText = 'display:block;width:520px;height:340px';
+    document.body.append(view);
+    let detach: (() => void) | undefined;
+    try {
+      await view.open(book);
+      await view.goTo(0);
+      const doc = view.renderer.getContents().find(({ index }) => index === 0)!.doc;
+      const link = doc.createElementNS('http://www.w3.org/1999/xhtml', 'a');
+      link.setAttribute('href', 'chapter-2.xhtml');
+      link.textContent = 'Read chapter two';
+      doc.body.prepend(link);
+      const seen: ReadingActivity[] = [];
+      detach = observeReadingSurface(
+        view,
+        'link-test',
+        () => true,
+        null,
+        (kind) => seen.push(kind),
+      );
+      link.focus();
+      await userEvent.keyboard('{Enter}');
+      await expect.poll(() => view.lastLocation?.locator?.resourceIndex).toBe(1);
+      await expect.poll(() => seen).toEqual(['turn']);
+    } finally {
+      detach?.();
+      view.close();
+      view.remove();
+      await book.destroy?.();
+    }
+  });
+
   it.each([
     'pdf',
     'epub',

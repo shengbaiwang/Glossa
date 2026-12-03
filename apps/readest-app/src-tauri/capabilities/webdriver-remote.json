@@ -64,6 +64,8 @@
         }
       ]
     },
+    "allow-pdf-thumbnail",
+    "allow-pdf-cancel-thumbnail",
     "allow-pdf-open-cache",
     "allow-pdf-release-source-session",
     "allow-pdf-read-ocr-page",

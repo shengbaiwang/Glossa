@@ -101,6 +101,7 @@ const publishNavigation = (bookDoc: BookDoc, staged: BookDoc) => {
   bookDoc.sections.forEach((section, index) => {
     section.fragments = staged.sections[index]?.fragments;
     section.location = staged.sections[index]?.location;
+    section.readingSize = staged.sections[index]?.readingSize;
   });
 };
 
@@ -291,7 +292,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       }
       const isPseStream = !!book.url && isPseStreamFileName(book.url);
       const isFeed = !!book.url && isFeedBookUrl(book.url);
-      const needsNav = book.format === 'EPUB';
+      const needsNav = ['EPUB', 'TXT', 'MD'].includes(book.format);
       // Capture before parsing; a replacement must never stamp an old result
       // with the new file's identity when the background calculation finishes.
       let navSource = needsNav ? await appService.getBookNavSource(book) : null;
@@ -393,6 +394,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
           const documentStarted = performance.now();
           const doc = await new DocumentLoader(file, {
             nativeFilePath: nativeFilePath ?? undefined,
+            pdfFingerprint: book.storedContentFingerprint ?? book.contentFingerprint,
             pdfOwner: { bookId: book.hash, revision: book.removal?.revision ?? 0 },
             autoPDFOCR: book.format === 'PDF',
           }).open();
@@ -429,7 +431,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       config.booknotes = config.booknotes?.filter((booknote) => booknote.cfi) ?? [];
       // A valid cache is cheap in development and production. A miss must not
       // hold up the chapter renderer or restoration of the saved CFI.
-      if (book.format === 'EPUB' && bookDoc.rendition?.layout !== 'pre-paginated') {
+      if (needsNav && bookDoc.rendition?.layout !== 'pre-paginated') {
         let shared = documentNavigation.get(bookDoc);
         // A secondary view must keep the prepared navigation of its shared
         // document, including enhancements that cannot be cached for old books.
@@ -513,7 +515,13 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
                       }
                     }),
                   );
-                  if (navSource && navIsCurrent()) {
+                  if (
+                    navSource &&
+                    navIsCurrent() &&
+                    input.sections?.every(
+                      (section) => freshNav.sections[section.id]?.readingSize !== undefined,
+                    )
+                  ) {
                     freshNav.source = navSource;
                     await appService.saveBookNav(book, freshNav);
                   }

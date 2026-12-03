@@ -14,7 +14,7 @@ const h = vi.hoisted(() => ({
     goRight: vi.fn(),
     deselect: vi.fn(),
     getCFI: vi.fn(() => 'cfi'),
-    renderer: { containerPosition: 100 },
+    renderer: { containerPosition: 100, handlesSelectionEdges: false },
   },
   appService: { isAndroidApp: false, isMobile: false },
   osPlatform: 'macos',
@@ -140,6 +140,7 @@ beforeEach(() => {
   h.pdf = false;
   h.viewSettings = { scrolled: false };
   h.view.renderer.containerPosition = 100;
+  h.view.renderer.handlesSelectionEdges = false;
 });
 
 afterEach(() => {
@@ -150,6 +151,28 @@ afterEach(() => {
 });
 
 describe('useTextSelector auto page-turn on corner dwell (#1354)', () => {
+  test('delegates corner dwell to an edge-aware paginator without a second turn', async () => {
+    h.view.renderer.handlesSelectionEdges = true;
+    const { result } = setup();
+    result.current.handlePointerDown(doc, 0, { pointerType: 'mouse' } as PointerEvent);
+    pointerMove(result, 970, 970);
+    caretMove(result, 970, 970);
+    await advance();
+    expect(h.view.next).not.toHaveBeenCalled();
+  });
+
+  test('the Android bridge keeps its native touch dwell when the renderer delegates', async () => {
+    h.appService = { isAndroidApp: true, isMobile: true };
+    h.osPlatform = 'android';
+    const { result } = setup();
+    result.current.handleTouchStart();
+    setSelection(true);
+    result.current.handleNativeTouchMove(970, 970, doc);
+    await advance();
+    expect(h.view.next).toHaveBeenCalledTimes(1);
+    result.current.handleTouchEnd();
+  });
+
   test('a PDF selection at the top-left edge never starts the generic corner turn', async () => {
     h.pdf = true;
     const { result } = setup();

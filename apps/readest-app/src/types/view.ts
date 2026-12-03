@@ -36,6 +36,8 @@ export interface Renderer extends HTMLElement {
   atStart: boolean;
   atEnd: boolean;
   containerPosition: number;
+  readonly handlesSelectionEdges?: boolean;
+  didTurnSelection?: (doc: Document) => boolean;
   scrollProp: 'scrollLeft' | 'scrollTop';
   sideProp: 'width' | 'height';
   pageColors?: {
@@ -136,7 +138,7 @@ export interface FoliateView extends HTMLElement {
   addAnnotation: (
     note: BookNote & { value?: string },
     remove?: boolean,
-  ) => { index: number; label: string };
+  ) => Promise<{ index: number; label: string } | void>;
   search: (config: BookSearchConfig) => AsyncGenerator<BookSearchResult | string, void, void>;
   clearSearch: () => void;
   setSearchMatchActive: (cfi: string | null) => Promise<void>;

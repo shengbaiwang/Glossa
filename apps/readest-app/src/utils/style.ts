@@ -745,24 +745,37 @@ const getTranslationStyles = (showSource: boolean) => `
   }
 `;
 
-const getWarichuStyles = () => `
+export const getWarichuStyles = () => `
   /* Warichu (割注/夹注) — double-line inline annotation */
   .warichu-pending {
     display: inline;
     font-size: 0.5em;
     line-height: 1.1;
   }
-  .warichu-chunk {
+  .warichu-head, .warichu-track { display: inline; }
+  .warichu-track { unicode-bidi: isolate; }
+  .warichu-slot {
     display: inline-block;
-    line-height: 1.1;
+    position: relative;
     font-size: 0.5em;
+    line-height: 1.1;
+    inline-size: 2em;
+    block-size: 2.2em;
     text-indent: 0;
     vertical-align: middle !important;
-    width: 1lh !important;
-    text-align: center !important;
+    pointer-events: none;
   }
-  .warichu-chunk .warichu-line {
-    display: inline;
+  .warichu-rows {
+    position: absolute;
+    inset-inline-start: 0;
+    inset-block-start: 0;
+    pointer-events: auto;
+  }
+  .warichu-line {
+    display: block;
+    white-space: nowrap;
+    text-align: center;
+    block-size: 1.1em;
   }
   .warichu-open,
   .warichu-close {

@@ -1,5 +1,5 @@
 export interface TxtConverterWorkerRequest {
-  type: 'convert';
+  type: 'convert' | 'reading';
   payload: {
     file: File;
     author?: string;
@@ -25,4 +25,8 @@ export interface TxtConverterWorkerError {
   };
 }
 
-export type TxtConverterWorkerResponse = TxtConverterWorkerSuccess | TxtConverterWorkerError;
+export type TxtReadingEntries = { type: 'reading'; entries: Map<string, Blob> };
+export type TxtConverterWorkerResponse =
+  | TxtConverterWorkerSuccess
+  | TxtReadingEntries
+  | TxtConverterWorkerError;

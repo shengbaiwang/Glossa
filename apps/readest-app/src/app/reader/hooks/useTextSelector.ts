@@ -655,7 +655,7 @@ export const useTextSelector = (
       // iOS no longer needs a special path: the native plugin
       // (ContextMenuSuppressor) suppresses the system selection menu, so
       // iOS selections go through the same path as desktop.
-      if (isPointerInside) {
+      if (isPointerInside || view?.renderer.didTurnSelection?.(doc)) {
         isUpToPopup.current = true;
         makeSelection(sel, index, true, false, trimPoint);
       } else if (appService?.isAndroidApp) {
@@ -713,7 +713,9 @@ export const useTextSelector = (
   // The PDF renderer owns cross-page selection and requires an actual edge drag.
   // A stationary caret or a hover after release is never a navigation gesture.
   const canTurnNativeSelection = () =>
-    !pdfOwnsSelectionTurns && (isPointerDown.current || isTouchStarted.current);
+    !pdfOwnsSelectionTurns &&
+    !view?.renderer?.handlesSelectionEdges &&
+    (isPointerDown.current || isTouchStarted.current);
 
   // The corner the latest pointer (pointermove / native touchmove) position is in.
   const pointerCornerNow = (): Corner | null => cornerAtPoint(pointerPos.current);

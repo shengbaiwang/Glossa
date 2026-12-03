@@ -45,7 +45,6 @@ import { mountAdditionalFonts, mountCustomFont } from '@/styles/fonts';
 import { layoutWarichu, relayoutWarichu } from '@/utils/warichu';
 
 import { getBookDirFromLanguage, getBookDirFromWritingMode } from '@/utils/book';
-import { getIndexFromCfi } from '@/utils/cfi';
 import { useUICSS } from '@/hooks/useUICSS';
 import {
   handleKeydown,
@@ -407,26 +406,6 @@ const FoliateViewer: React.FC<{
         manageSyntaxHighlighting(detail.doc, viewSettings);
       }
 
-      setTimeout(() => {
-        const sectionIndex = detail.index;
-        const booknotes = config.booknotes || [];
-        booknotes
-          .filter(
-            (item) =>
-              !item.deletedAt &&
-              item.type === 'annotation' &&
-              item.style &&
-              getIndexFromCfi(item.cfi) === sectionIndex,
-          )
-          .map((annotation) => {
-            try {
-              viewRef.current?.addAnnotation(annotation);
-            } catch (err) {
-              console.warn('Failed to add annotation', { annotation, error: err });
-            }
-          });
-      }, 100);
-
       if (!detail.doc.isEventListenersAdded) {
         // listened events in iframes are posted to the main window
         // and then used by useMouseEvent and useTouchEvent
@@ -739,6 +718,8 @@ const FoliateViewer: React.FC<{
         getLoadedFonts(),
       );
 
+      view.renderer.setAttribute('progress-label', _('Reading Progress'));
+      view.renderer.toggleAttribute('native-selection-bridge', !!appService?.isAndroidApp);
       doubleClickDisabled.current = viewSettings.disableDoubleClick!;
       const animated = viewSettings.animated!;
       const eink = viewSettings.isEink!;
